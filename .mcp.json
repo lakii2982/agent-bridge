@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "agent-bridge": {
+      "command": "/bin/sh",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/bin/launch.sh"]
+    }
+  }
+}

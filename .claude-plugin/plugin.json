@@ -1,0 +1,19 @@
+{
+  "name": "agent-bridge",
+  "version": "0.2.0",
+  "description": "Delegate independent work to local agent CLIs (Codex, Kimi Code, OpenCode, DeepSeek Harness) as asynchronous external subagents.",
+  "author": {
+    "name": "lakii2982"
+  },
+  "license": "MIT",
+  "keywords": [
+    "subagent",
+    "delegation",
+    "orchestration",
+    "codex",
+    "kimi",
+    "opencode",
+    "deepseek",
+    "mcp"
+  ]
+}

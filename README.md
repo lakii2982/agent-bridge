@@ -1,0 +1,162 @@
+# agent-bridge
+
+把本机已装的 agent CLI 变成 Claude 可以异步委托的**外部子代理**。
+
+Claude 自己的 shell 跑在隔离沙箱里，够不到你 Mac 上的二进制。这个插件自带一个跑在**宿主机**上的 MCP server，由它去 spawn 真正的 CLI，所以委托真的落在你的文件系统上，用的是别家模型。
+
+支持四个工具：`codex`、`kimi`（Kimi Code CLI）、`opencode`、`dsh`（DeepSeek Harness）。
+
+## 一条命令装好
+
+```bash
+./install.sh
+```
+
+装到 `~/.claude/plugins/agent-bridge`，设好权限，**然后自动跑一次全面自检**并打印接法。
+不会碰你的 MCP 配置，也不会碰任务历史。重复执行是原地更新。
+
+```bash
+./install.sh --target ~/somewhere        # 换目标目录
+./install.sh --no-doctor                 # 跳过自检
+```
+
+## 架构
+
+```
+Claude ⇄ MCP(stdio) ⇄ bridge.mjs ──spawn(detached)──► runner.mjs ──► codex / kimi / opencode / dsh
+                                                          │
+                                                          └─► ~/.agent-bridge/tasks/<id>/
+                                                                task.json  stdout.log  stderr.log  result.md
+```
+
+- **异步**：`delegate_task` 立刻返回 task_id，任务在独立进程组里跑，可多个并行。
+- **跨重启**：状态落盘，app 重开后照样取结果；runner 被强杀时状态自愈成 `interrupted`。
+- **可取消**：`cancel_task` 向进程组发 SIGTERM，连带 agent 自己起的子进程一起收掉。
+- **可续聊**：`resume_task` 用各家原生 session（dsh 除外，headless 是一次性的）。
+- 零依赖：只用 Node 标准库，不需要 `npm install`。
+
+## 前置要求
+
+Node.js 18+。四个 CLI 按需装，缺哪个自检会直接说。
+
+| Agent | 二进制 | 登录 |
+|---|---|---|
+| codex | `codex` | `codex login`，或 `CODEX_API_KEY` |
+| kimi | `kimi` | `kimi login`（设备码） |
+| opencode | `opencode` | `opencode auth login` |
+| dsh | `dsh` | `DEEPSEEK_API_KEY` 或 `~/.dsh/.credentials.yaml` |
+
+## 接好线先自检
+
+```bash
+node ~/.claude/plugins/agent-bridge/server/doctor.mjs
+```
+
+它会做五件事，任何一项不通都会指名道姓告诉你怎么修：
+
+1. **运行时与 PATH** — node 版本、登录 shell 解析出的 PATH 条目数（桌面 app 的 PATH 往往很短）。
+2. **代理** — 代理从哪来（系统/环境变量/显式/端口嗅探）、端口是否真的能连、loopback 是否已排除、各厂商 API 直连通不通。
+3. **MCP 自举** — 真的把 bridge 拉起来发一次 `initialize`，确认 server 能响应。
+4. **每个 CLI** — 二进制路径、`--version`、本地登录态，以及**拿它自己的 `--help` 逐条核对我适配器里用到的 flag**（厂商改接口时立刻暴露）。
+5. **可选冒烟** — `--smoke codex` 真跑一个一词任务，端到端验证鉴权与网络（会花一两个 token）。
+
+退出码 0 表示能查的都正常。`--json` 给机器读，`--offline` 跳过外网探测。
+
+## 代理是怎么解决的
+
+这是这套东西最容易翻车的地方，所以单独说。四个 CLI 都是 Node/Rust 程序，**不读 macOS 系统代理设置**，而 QuickQ 这类「系统代理 + 无 TUN」的模式对它们完全隐形。`server/lib/proxy.mjs` 分四层解决：
+
+1. **显式覆盖**：`AGENT_BRIDGE_PROXY=http://127.0.0.1:1087`；设成 `none` 可彻底关闭。
+2. **继承**：已有的 `HTTPS_PROXY` / `ALL_PROXY`（大小写都认）直接沿用。
+3. **系统代理**：解析 `scutil --proxy`，支持 HTTP / HTTPS / SOCKS 三种形态，连 `ExceptionsList` 里的例外域名一起带过来。
+4. **端口嗅探**：以上都没有时，探测本机常见代理端口（1087、7890/7891、1080、10808/10809、6152、8118、8888），谁在监听就用谁。
+
+同时做三件容易被忽略的事：
+
+- **大小写都导出**（`HTTPS_PROXY` + `https_proxy`），因为有的 CLI 只读其中一种；
+- **强制排除回环**：`NO_PROXY=localhost,127.0.0.1,::1,...`，否则 opencode 的本地服务（127.0.0.1:4096）和 `kimi web`（127.0.0.1:58627）会被自己代理掉，报一堆莫名其妙的错；
+- **设置 `NODE_USE_ENV_PROXY=1`**：Node 24+ 的内置 fetch 只有开了这个才认环境变量代理，其它运行时无副作用。
+
+如果系统只对外暴露 SOCKS，会如实报「HTTP-only 的 CLI 不会走它」，而不是假装成功。
+
+## 工具
+
+| 工具 | 作用 |
+|---|---|
+| `list_agents` | 发现可用 CLI、版本、登录态、代理状态、权限档位 |
+| `delegate_task` | 派活，立即返回 task_id（`agent`/`prompt` 必填，可选 `cwd`/`model`/`timeout_ms`） |
+| `task_status` | 单个任务状态，或省略 task_id 列出最近 20 个 |
+| `task_result` | 取结果，`wait_ms` 最多阻塞 120s |
+| `task_log` | 看 stdout/stderr 的实时尾巴 |
+| `resume_task` | 同一 session 里追问，返回新的 task_id |
+| `cancel_task` | 取消运行中的任务 |
+
+典型节奏：`delegate_task` → `task_result {wait_ms: 60000}` → 没完就再来一次或看 `task_log`。
+
+## 实际执行的命令
+
+全自动档位，无人值守。可以拿来审：
+
+| Agent | 命令 |
+|---|---|
+| codex | `codex exec [--skip-git-repo-check] --json --sandbox danger-full-access -o result.md [-m/--model M] "<prompt>"` |
+| codex 续聊 | `codex exec resume <thread_id> ... "<prompt>"` |
+| kimi | `kimi -p "<prompt>" --output-format stream-json [-m M]` |
+| kimi 续聊 | `kimi -S <session_id> -p "<prompt>" --output-format stream-json` |
+| opencode | `opencode run "<prompt>" --auto --format json [-m provider/model] [--agent NAME]` |
+| opencode 续聊 | `opencode run ... --session <ses_id>`（无 id 时退化为 `--continue`） |
+| dsh | `dsh --profile headless "<prompt>"`（`DSH_PERMISSION_MODE=danger-full-access`） |
+
+几处刻意的细节：codex 的 `--full-auto` 上游已废弃，改用 `--sandbox`；kimi 的 `-p` 不能和
+`--auto`/`--yolo` 同用（它本身就是自动档），所以没加；codex 在非 git 目录会拒绝运行，自动补
+`--skip-git-repo-check`；dsh headless 只把最终答案打 stdout、reasoning 走 stderr，退出码 0 = completed。
+
+## 环境变量
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `AGENT_BRIDGE_HOME` | `~/.agent-bridge` | 任务状态目录 |
+| `AGENT_BRIDGE_WORK` | `~/agent-bridge-work` | 没给 `cwd` 时的工作区 |
+| `AGENT_BRIDGE_PROXY` | 自动 | 显式代理 URL；`none` 关闭代理 |
+| `AGENT_BRIDGE_SNIFF` | 开 | 设 `0` 关闭端口嗅探 |
+| `DSH_PERMISSION_MODE` | `danger-full-access` | 只有 dsh 用 |
+
+## 测试
+
+不需要真跑模型、不烧 token，用 mock CLI 覆盖协议、状态机与代理：
+
+```bash
+./test/run.sh              # 三套全跑（78 项断言）
+./test/run.sh e2e          # 协议 / 解析 / 续聊 / 取消 / 错误路径（39）
+./test/run.sh resilience   # 失败 / 超时 / 孤儿任务 / 跨重启恢复（10）
+./test/run.sh proxy        # 代理解析 / 选择顺序 / 真实走代理的请求（29）
+```
+
+代理那套会在本机起一个**真实 HTTP 代理 + 目标服务器**，然后走完整链路（bridge → runner →
+CLI 子进程）发一次请求，确认子进程拿到的 `HTTPS_PROXY` 真的可用、`NO_PROXY` 真的带上了。
+
+## 排障
+
+先跑 `doctor`，它能覆盖下面八成情况。
+
+**`"codex" was not found on PATH`** — 桌面 app 起的进程 PATH 很短。看 doctor 的 `[path]` 行；
+实在找不到就把 CLI 目录软链到 `/usr/local/bin`。
+
+**任务 `failed` 且 stderr 提示鉴权** — 那个 CLI 没登录，在终端里手动跑一次登录命令。
+
+**网络超时 / 连接被拒** — 看 doctor 的 `[proxy]` 与 `[network]`：如果厂商 API 直连不可达又没探到
+代理，显式设 `AGENT_BRIDGE_PROXY`。若报「SOCKS only」，说明该 CLI 只支持 HTTP 代理，需要在代理客户端里
+开一个 HTTP 端口。
+
+**本地服务报错**（opencode / kimi web）— 确认 `NO_PROXY` 里有 `127.0.0.1`（默认就有）。
+
+**`interrupted`** — runner 被强杀或机器重启，结果可能没写完。看该任务目录下的 `stdout.log`。
+
+## 已知边界
+
+- `dsh` 不能续聊（headless 每次新会话）。多轮要接它的 `sdk` profile（JSON-RPC）。
+- 只做了这四个 agent；`agy`（Antigravity CLI）的接入形状已确认（`agy -p ... --output-format json
+  --dangerously-skip-permissions`，`--conversation <id>` 续聊），加一个 adapter 即可。
+- 不做流式回传：目前是「跑完取结果 + 可看日志尾巴」。要实时推送得接 ACP 或各家 server API。
+- 输出解析基于各家当前 headless 文档；厂商改格式时 `doctor` 会先报 flag 漂移，解析类改动在
+  `adapters.mjs` 的 `parse()`。
