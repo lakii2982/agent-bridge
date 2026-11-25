@@ -125,16 +125,23 @@ export function systemProxyEnv() {
 
 /** Environment handed to child CLI processes. */
 export function childEnv(extra = {}) {
-  return {
+  const env = {
     ...process.env,
     PATH: hostPath(),
     // Keep output free of interactive prompting and colour codes.
     NO_COLOR: process.env.NO_COLOR ?? '1',
     TERM: process.env.TERM ?? 'dumb',
     CI: process.env.CI ?? '1',
-    ...systemProxyEnv(),
-    ...extra,
   };
+  const proxy = systemProxyEnv();
+  // Going direct must actually mean direct: a dead proxy left in our inherited
+  // env (QuickQ writes one into launchd) would otherwise poison every call.
+  if (!proxy.HTTPS_PROXY && !proxy.HTTP_PROXY && !proxy.ALL_PROXY) {
+    for (const key of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy']) {
+      delete env[key];
+    }
+  }
+  return { ...env, ...proxy, ...extra };
 }
 
 export function expandHome(input) {

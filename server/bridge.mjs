@@ -30,7 +30,7 @@ import {
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER = path.join(HERE, 'runner.mjs');
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 const MAX_RESULT_CHARS = 12000;
 
 ensureDirs();
@@ -469,7 +469,7 @@ const TOOLS = [
   {
     name: 'list_agents',
     description:
-      'List the local agent CLIs available for delegation (codex, kimi, opencode, dsh) with binary discovery, resume support, permission flags and guidance. Pass probe:true to also run --version and inspect local credential files.',
+      'List the local agent CLIs available for delegation (codex, kimi, opencode) with binary discovery, resume support, permission flags and guidance. Pass probe:true to also run --version and inspect local credential files.',
     inputSchema: {
       type: 'object',
       properties: {

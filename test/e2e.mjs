@@ -91,7 +91,7 @@ try {
 
   console.log('\n[2] list_agents (probe)');
   const agents = await tool('list_agents', { probe: true });
-  check(agents.payload.availability.ready.length === 4, 'all four agents discovered', agents.payload.availability);
+  check(agents.payload.availability.ready.length === 3, 'all three agents discovered', agents.payload.availability);
   const codexEntry = agents.payload.agents.find((a) => a.agent === 'codex');
   check(codexEntry.version === 'codex 9.9.9-mock', 'version probe works', codexEntry);
   check(codexEntry.binary === path.join(MOCK_BIN, 'codex'), 'binary resolved via PATH', codexEntry.binary);
@@ -118,20 +118,17 @@ try {
   check(resumedResult.payload.result.includes('MOCK-CODEX-FOLLOWUP'), 'follow-up used resume path', resumedResult.payload.result);
   check(resumedResult.payload.session_id === 'th_mock_abc', 'session id carried across resume');
 
-  console.log('\n[4] kimi + opencode + dsh in parallel');
-  const [kimiTask, openTask, dshTask] = await Promise.all([
+  console.log('\n[4] kimi + opencode in parallel');
+  const [kimiTask, openTask] = await Promise.all([
     tool('delegate_task', { agent: 'kimi', prompt: 'analyse the repo', cwd: PROJ }),
     tool('delegate_task', { agent: 'opencode', prompt: 'fix the failing test', cwd: PROJ }),
-    tool('delegate_task', { agent: 'dsh', prompt: 'draft a release note', cwd: PROJ }),
   ]);
-  const [kDone, oDone, dDone] = await Promise.all([
+  const [kDone, oDone] = await Promise.all([
     waitDone(kimiTask.payload.task_id),
     waitDone(openTask.payload.task_id),
-    waitDone(dshTask.payload.task_id),
   ]);
   check(kDone.status === 'succeeded', 'kimi succeeded', kDone);
   check(oDone.status === 'succeeded', 'opencode succeeded', oDone);
-  check(dDone.status === 'succeeded', 'dsh succeeded', dDone);
 
   const kimiResult = await tool('task_result', { task_id: kimiTask.payload.task_id });
   check(kimiResult.payload.result.includes('MOCK-KIMI-FRESH'), 'kimi stream-json parsed', kimiResult.payload.result);
@@ -141,15 +138,7 @@ try {
   check(openResult.payload.result.includes('MOCK-OPENCODE-FRESH'), 'opencode parts parsed', openResult.payload.result);
   check(openResult.payload.session_id === 'ses_mock_123', 'opencode session id captured', openResult.payload.session_id);
 
-  const dshResult = await tool('task_result', { task_id: dshTask.payload.task_id });
-  check(dshResult.payload.result.includes('MOCK-DSH-FRESH'), 'dsh stdout parsed', dshResult.payload.result);
-
-  console.log('\n[5] dsh resume is refused with guidance');
-  const dshResume = await tool('resume_task', { task_id: dshTask.payload.task_id, prompt: 'continue' });
-  check(dshResume.isError === true, 'dsh resume returns isError', dshResume.payload);
-  check(/cannot resume/i.test(dshResume.text), 'explains why', dshResume.text);
-
-  console.log('\n[6] cancel a running task');
+  console.log('\n[5] cancel a running task');
   const slow = await tool('delegate_task', { agent: 'codex', prompt: 'long job __SLEEP__', cwd: PROJ });
   await sleep(1200);
   const cancel = await tool('cancel_task', { task_id: slow.payload.task_id });
@@ -162,7 +151,7 @@ try {
   }
   check(slowDone?.status === 'canceled', `cancel ended the task (${slowDone?.status})`, slowDone);
 
-  console.log('\n[7] error paths');
+  console.log('\n[6] error paths');
   const badAgent = await tool('delegate_task', { agent: 'nope', prompt: 'x' });
   check(badAgent.isError === true, 'unknown agent rejected', badAgent.text);
   const badCwd = await tool('delegate_task', { agent: 'codex', prompt: 'x', cwd: path.join(ROOT, 'definitely-missing-dir') });
@@ -174,9 +163,9 @@ try {
   const unknownMethod = await rpc('resources/list', {});
   check(unknownMethod.error?.code === -32601, 'unknown method -> -32601', unknownMethod.error);
 
-  console.log('\n[8] listing and logs');
+  console.log('\n[7] listing and logs');
   const statuses = await tool('task_status', {});
-  check(statuses.payload.count >= 6, `task list populated (${statuses.payload.count})`);
+  check(statuses.payload.count >= 5, `task list populated (${statuses.payload.count})`);
   const log = await tool('task_log', { task_id: codexId, stream: 'stderr', tail_lines: 10 });
   check(log.payload.text.includes('codex progress noise'), 'stderr log readable', log.payload.text);
   const artifacts = fs.readdirSync(path.join(ROOT, 'state/tasks', codexId));

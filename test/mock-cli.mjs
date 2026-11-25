@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Mock agent CLI used by the test suites. Behaviour keys off the invoked
-// basename (the tests symlink this file to codex/kimi/opencode/dsh), so the
+// basename (the tests symlink this file to codex/kimi/opencode), so the
 // adapters under test see realistic output shapes without running a real model.
 
 import fs from 'node:fs';
@@ -37,7 +37,6 @@ function resolvePrompt() {
     case 'kimi': return flagValue('-p') ?? '';
     case 'opencode': return args[1] ?? '';
     case 'codex':
-    case 'dsh':
     default: return args[args.length - 1] ?? '';
   }
 }
@@ -129,11 +128,6 @@ if (prompt.includes('__PROXY_CHECK__')) {
       console.log(JSON.stringify({ type: 'text', sessionID: 'ses_mock_123', part: { type: 'text', text: `MOCK-OPENCODE-${tag} answer for: ${prompt}` } }));
       console.log(JSON.stringify({ type: 'step_finish', sessionID: 'ses_mock_123' }));
       log('opencode progress');
-      break;
-    }
-    case 'dsh': {
-      console.log(`MOCK-DSH-${tag} answer for: ${prompt}`);
-      log('dsh: reasoning: thinking...');
       break;
     }
     default:

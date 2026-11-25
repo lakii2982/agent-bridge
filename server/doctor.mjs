@@ -29,7 +29,7 @@ const skipNetwork = argv.includes('--offline');
 const VENDOR_HOSTS = [
   ['api.openai.com', 443, 'codex'],
   ['api.kimi.com', 443, 'kimi'],
-  ['api.deepseek.com', 443, 'dsh'],
+  ['opencode.ai', 443, 'opencode'],
 ];
 
 const results = [];

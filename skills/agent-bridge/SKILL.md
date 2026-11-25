@@ -1,12 +1,12 @@
 ---
 name: agent-bridge
-description: Delegate independent work to the user's locally installed agent CLIs (Codex, Kimi Code, OpenCode, DeepSeek Harness) as asynchronous external subagents. Use when a task is self-contained, long-running, or better handled by another vendor's model or toolchain — or when several independent jobs could run in parallel.
+description: Delegate independent work to the user's locally installed agent CLIs (Codex, Kimi Code, OpenCode) as asynchronous external subagents. Use when a task is self-contained, long-running, or better handled by another vendor's model or toolchain — or when several independent jobs could run in parallel.
 ---
 
 # Delegating work to local agent CLIs
 
 `agent-bridge` exposes the user's own installed CLIs as asynchronous subagents:
-`codex`, `kimi`, `opencode`, `dsh`. Each job runs detached on the user's machine,
+`codex`, `kimi`, `opencode`. Each job runs detached on the user's machine,
 in full-autonomy mode, with its own task id.
 
 Two things make this different from the built-in `Agent` tool:
@@ -39,8 +39,7 @@ Delegating a five-line edit costs more than doing it.
 |---|---|
 | `codex` | Surgical code changes, repo-wide refactors, patch-shaped output. Most predictable for "edit these files and stop". |
 | `kimi` | Very large context (up to 1M tokens), whole-repo understanding, long-horizon analysis. |
-| `opencode` | You need a specific model from a specific provider (`model: "provider/model"`) or a named agent (`agent_name`). |
-| `dsh` | Documents, spreadsheets, slides, research — work that is not purely coding. One-shot only: no resume. |
+| `opencode` | You need a specific model from a specific provider (`model: "provider/model"` or `"provider/model#variant"`) or a named agent (`agent_name`). |
 
 When unsure, `codex` for code and `kimi` for reading/analysis.
 
@@ -86,7 +85,7 @@ duplicate.
 `resume_task {task_id, prompt}` continues the same CLI session — it keeps the
 agent's own context, so the follow-up can be short ("now add tests for the
 change"). It creates a **new** task id pointing at the same session. Supported by
-`codex`, `kimi`, and `opencode`; `dsh` headless is one-shot and will refuse.
+`codex`, `kimi`, and `opencode`; all three support it.
 
 Resume only works within the same working directory and while the vendor's
 session files still exist. For a different direction, delegate fresh instead.
@@ -96,8 +95,8 @@ session files still exist. For a different direction, delegate fresh instead.
 A task's `status` is `succeeded`, `failed`, `timeout`, `canceled`, or
 `interrupted`. For anything but success, read `error` and `stderr_tail` — they
 usually name the cause (missing auth, bad flag, missing repo). Common causes:
-the CLI is not logged in (`codex login`, `kimi login`, `opencode auth login`,
-`DEEPSEEK_API_KEY`), or `codex` was pointed at a directory outside a git repo
+the CLI is not logged in (`codex login`, `kimi login`, `opencode auth login`),
+or `codex` was pointed at a directory outside a git repo
 (it is handled automatically, but worth knowing).
 
 Report the failure to the user with the actual message rather than silently

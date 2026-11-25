@@ -4,7 +4,7 @@
 
 Claude 自己的 shell 跑在隔离沙箱里，够不到你 Mac 上的二进制。这个插件自带一个跑在**宿主机**上的 MCP server，由它去 spawn 真正的 CLI，所以委托真的落在你的文件系统上，用的是别家模型。
 
-支持四个工具：`codex`、`kimi`（Kimi Code CLI）、`opencode`、`dsh`（DeepSeek Harness）。
+支持三个工具：`codex`、`kimi`（Kimi Code CLI）、`opencode`。
 
 ## 一条命令装好
 
@@ -23,7 +23,7 @@ Claude 自己的 shell 跑在隔离沙箱里，够不到你 Mac 上的二进制�
 ## 架构
 
 ```
-Claude ⇄ MCP(stdio) ⇄ bridge.mjs ──spawn(detached)──► runner.mjs ──► codex / kimi / opencode / dsh
+Claude ⇄ MCP(stdio) ⇄ bridge.mjs ──spawn(detached)──► runner.mjs ──► codex / kimi / opencode
                                                           │
                                                           └─► ~/.agent-bridge/tasks/<id>/
                                                                 task.json  stdout.log  stderr.log  result.md
@@ -32,19 +32,18 @@ Claude ⇄ MCP(stdio) ⇄ bridge.mjs ──spawn(detached)──► runner.mjs �
 - **异步**：`delegate_task` 立刻返回 task_id，任务在独立进程组里跑，可多个并行。
 - **跨重启**：状态落盘，app 重开后照样取结果；runner 被强杀时状态自愈成 `interrupted`。
 - **可取消**：`cancel_task` 向进程组发 SIGTERM，连带 agent 自己起的子进程一起收掉。
-- **可续聊**：`resume_task` 用各家原生 session（dsh 除外，headless 是一次性的）。
+- **可续聊**：`resume_task` 用各家原生 session。
 - 零依赖：只用 Node 标准库，不需要 `npm install`。
 
 ## 前置要求
 
-Node.js 18+。四个 CLI 按需装，缺哪个自检会直接说。
+Node.js 18+。三个 CLI 按需装，缺哪个自检会直接说。
 
 | Agent | 二进制 | 登录 |
 |---|---|---|
 | codex | `codex` | `codex login`，或 `CODEX_API_KEY` |
 | kimi | `kimi` | `kimi login`（设备码） |
 | opencode | `opencode` | `opencode auth login` |
-| dsh | `dsh` | `DEEPSEEK_API_KEY` 或 `~/.dsh/.credentials.yaml` |
 
 ## 接好线先自检
 
@@ -64,12 +63,15 @@ node ~/.claude/plugins/agent-bridge/server/doctor.mjs
 
 ## 代理是怎么解决的
 
-这是这套东西最容易翻车的地方，所以单独说。四个 CLI 都是 Node/Rust 程序，**不读 macOS 系统代理设置**，而 QuickQ 这类「系统代理 + 无 TUN」的模式对它们完全隐形。`server/lib/proxy.mjs` 分四层解决：
+这是这套东西最容易翻车的地方，所以单独说。三个 CLI 都是 Node/Rust 程序，**不读 macOS 系统代理设置**，而 QuickQ 这类「系统代理 + 无 TUN」的模式对它们完全隐形。`server/lib/proxy.mjs` 分五层解决：
 
 1. **显式覆盖**：`AGENT_BRIDGE_PROXY=http://127.0.0.1:1087`；设成 `none` 可彻底关闭。
-2. **继承**：已有的 `HTTPS_PROXY` / `ALL_PROXY`（大小写都认）直接沿用。
-3. **系统代理**：解析 `scutil --proxy`，支持 HTTP / HTTPS / SOCKS 三种形态，连 `ExceptionsList` 里的例外域名一起带过来。
-4. **端口嗅探**：以上都没有时，探测本机常见代理端口（1087、7890/7891、1080、10808/10809、6152、8118、8888），谁在监听就用谁。
+2. **launchd**：读 `launchctl getenv`。QuickQ 每次启动都会换端口并写进 launchd，长驻的 app 却只在启动时拷一份 env，这一层拿的是**当前**的值。
+3. **继承**：已有的 `HTTPS_PROXY` / `ALL_PROXY`（大小写都认）直接沿用。
+4. **系统代理**：解析 `scutil --proxy`，支持 HTTP / HTTPS / SOCKS 三种形态，连 `ExceptionsList` 里的例外域名一起带过来。
+5. **端口嗅探**：以上都没有时，先探常见端口（1087、7890/7891、1080、10808/10809、6152、8118、8888），再用 `lsof` 找 QuickQ / Clash / Surge 之类进程实际监听的端口——随机端口也找得到。
+
+前四层拿到的候选值都会**先做一次 TCP 存活校验**，连不上就跳过并记进 `detail`。没有这一步，代理客户端退出后残留在 launchd/env 里的死端口会压过后面所有正确来源，表现成「所有 CLI 都 ECONNREFUSED」。`AGENT_BRIDGE_VERIFY_PROXY=0` 可关掉校验（只在测试里用）。
 
 同时做三件容易被忽略的事：
 
@@ -105,11 +107,10 @@ node ~/.claude/plugins/agent-bridge/server/doctor.mjs
 | kimi 续聊 | `kimi -S <session_id> -p "<prompt>" --output-format stream-json` |
 | opencode | `opencode run "<prompt>" --auto --format json [-m provider/model] [--agent NAME]` |
 | opencode 续聊 | `opencode run ... --session <ses_id>`（无 id 时退化为 `--continue`） |
-| dsh | `dsh --profile headless "<prompt>"`（`DSH_PERMISSION_MODE=danger-full-access`） |
 
 几处刻意的细节：codex 的 `--full-auto` 上游已废弃，改用 `--sandbox`；kimi 的 `-p` 不能和
 `--auto`/`--yolo` 同用（它本身就是自动档），所以没加；codex 在非 git 目录会拒绝运行，自动补
-`--skip-git-repo-check`；dsh headless 只把最终答案打 stdout、reasoning 走 stderr，退出码 0 = completed。
+`--skip-git-repo-check`；`codex exec resume` 不接受 `--sandbox`，续聊走 CLI 自己的沙箱配置。
 
 ## 环境变量
 
@@ -119,7 +120,7 @@ node ~/.claude/plugins/agent-bridge/server/doctor.mjs
 | `AGENT_BRIDGE_WORK` | `~/agent-bridge-work` | 没给 `cwd` 时的工作区 |
 | `AGENT_BRIDGE_PROXY` | 自动 | 显式代理 URL；`none` 关闭代理 |
 | `AGENT_BRIDGE_SNIFF` | 开 | 设 `0` 关闭端口嗅探 |
-| `DSH_PERMISSION_MODE` | `danger-full-access` | 只有 dsh 用 |
+| `AGENT_BRIDGE_VERIFY_PROXY` | 开 | 设 `0` 关闭代理存活校验（仅测试用） |
 
 ## 测试
 
@@ -127,9 +128,9 @@ node ~/.claude/plugins/agent-bridge/server/doctor.mjs
 
 ```bash
 ./test/run.sh              # 三套全跑（78 项断言）
-./test/run.sh e2e          # 协议 / 解析 / 续聊 / 取消 / 错误路径（39）
+./test/run.sh e2e          # 协议 / 解析 / 续聊 / 取消 / 错误路径（35）
 ./test/run.sh resilience   # 失败 / 超时 / 孤儿任务 / 跨重启恢复（10）
-./test/run.sh proxy        # 代理解析 / 选择顺序 / 真实走代理的请求（29）
+./test/run.sh proxy        # 代理解析 / 选择顺序 / 存活校验 / 真实走代理的请求（33）
 ```
 
 代理那套会在本机起一个**真实 HTTP 代理 + 目标服务器**，然后走完整链路（bridge → runner →
@@ -154,8 +155,7 @@ CLI 子进程）发一次请求，确认子进程拿到的 `HTTPS_PROXY` 真的�
 
 ## 已知边界
 
-- `dsh` 不能续聊（headless 每次新会话）。多轮要接它的 `sdk` profile（JSON-RPC）。
-- 只做了这四个 agent；`agy`（Antigravity CLI）的接入形状已确认（`agy -p ... --output-format json
+- 只做了这三个 agent；`agy`（Antigravity CLI）的接入形状已确认（`agy -p ... --output-format json
   --dangerously-skip-permissions`，`--conversation <id>` 续聊），加一个 adapter 即可。
 - 不做流式回传：目前是「跑完取结果 + 可看日志尾巴」。要实时推送得接 ACP 或各家 server API。
 - 输出解析基于各家当前 headless 文档；厂商改格式时 `doctor` 会先报 flag 漂移，解析类改动在

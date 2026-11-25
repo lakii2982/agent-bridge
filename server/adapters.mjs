@@ -83,7 +83,9 @@ export const AGENTS = {
     buildResume(ctx) {
       const args = ['exec', 'resume', ctx.sessionId];
       if (!ctx.inGitRepo) args.push('--skip-git-repo-check');
-      args.push('--json', '--sandbox', 'danger-full-access', '-o', ctx.resultFile);
+      // `codex exec resume` accepts no --sandbox flag (0.166 rejects it), so a
+      // resumed turn inherits whatever sandbox the CLI is configured with.
+      args.push('--json', '-o', ctx.resultFile);
       if (ctx.model) args.push('--model', ctx.model);
       if (ctx.extraArgs?.length) args.push(...ctx.extraArgs);
       args.push(ctx.prompt);
@@ -246,57 +248,6 @@ export const AGENTS = {
       ]);
       if (file) return { state: 'saved-login', detail: file };
       return { state: 'unknown', detail: 'no opencode auth file; run `opencode auth login`' };
-    },
-  },
-
-  dsh: {
-    id: 'dsh',
-    label: 'DeepSeek Harness',
-    bin: 'dsh',
-    docs: 'https://deepseek-harness.github.io/deepseek-harness/en/guide/quickstart',
-    resume: false,
-    strengths:
-      'Plugin-composable harness with document/spreadsheet/artifact tooling beyond pure coding work.',
-    permissions:
-      'DSH_PERMISSION_MODE=danger-full-access for unattended runs (base profiles default to workspace-write).',
-    quirks:
-      'The headless profile runs one fresh persisted session and prints only the final answer on stdout (reasoning goes to stderr); exit 0 = completed. It cannot resume a session — continuing a conversation needs the `sdk` profile over JSON-RPC.',
-    helpProbes: [{ args: ['--help'], expect: ['--profile'] }],
-
-    buildRun(ctx) {
-      const args = ['--profile', 'headless'];
-      if (ctx.extraArgs?.length) args.push(...ctx.extraArgs);
-      args.push(ctx.prompt);
-      return {
-        args,
-        env: { DSH_PERMISSION_MODE: process.env.DSH_PERMISSION_MODE || 'danger-full-access' },
-      };
-    },
-
-    buildResume(ctx) {
-      throw new Error(
-        'DeepSeek Harness headless mode cannot resume a session (each run creates a fresh persisted session). ' +
-          'Delegate a self-contained follow-up with delegate_task instead, or wire the `sdk` profile for multi-turn work.',
-      );
-    },
-
-    parse({ stdout }) {
-      return { text: String(stdout).trim(), sessionId: null };
-    },
-
-    authHint() {
-      if (process.env.DEEPSEEK_API_KEY) {
-        return { state: 'env-key', detail: 'DEEPSEEK_API_KEY is set' };
-      }
-      const dshHome = process.env.DSH_HOME;
-      const candidates = [
-        dshHome ? path.join(dshHome, '.credentials.yaml') : null,
-        path.join(os.homedir(), '.dsh', '.credentials.yaml'),
-        path.join(os.homedir(), '.dsh', '.env'),
-      ].filter(Boolean);
-      const file = authFileExists(candidates);
-      if (file) return { state: 'saved-login', detail: file };
-      return { state: 'unknown', detail: 'no DEEPSEEK_API_KEY and no ~/.dsh/.credentials.yaml' };
     },
   },
 };

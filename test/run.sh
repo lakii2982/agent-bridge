@@ -15,7 +15,7 @@ mkdir -p "$ROOT/bin" "$ROOT/state" "$ROOT/work" "$ROOT/proj"
 
 cp "$HERE/mock-cli.mjs" "$ROOT/bin/mock-cli.mjs"
 chmod +x "$ROOT/bin/mock-cli.mjs"
-for name in codex kimi opencode dsh; do
+for name in codex kimi opencode; do
   ln -sf "$ROOT/bin/mock-cli.mjs" "$ROOT/bin/$name"
 done
 

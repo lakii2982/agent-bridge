@@ -27,7 +27,7 @@ function check(cond, label, detail) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Isolate from whatever proxy this shell happens to export.
-const PROXY_KEYS = ['HTTPS_PROXY','https_proxy','HTTP_PROXY','http_proxy','ALL_PROXY','all_proxy','NO_PROXY','no_proxy','AGENT_BRIDGE_PROXY','AGENT_BRIDGE_SCUTIL_FILE','AGENT_BRIDGE_SNIFF'];
+const PROXY_KEYS = ['HTTPS_PROXY','https_proxy','HTTP_PROXY','http_proxy','ALL_PROXY','all_proxy','NO_PROXY','no_proxy','AGENT_BRIDGE_PROXY','AGENT_BRIDGE_SCUTIL_FILE','AGENT_BRIDGE_SNIFF','AGENT_BRIDGE_LAUNCHD','AGENT_BRIDGE_VERIFY_PROXY'];
 const savedEnv = Object.fromEntries(PROXY_KEYS.map((k) => [k, process.env[k]]));
 for (const k of PROXY_KEYS) delete process.env[k];
 
@@ -179,6 +179,9 @@ try {
   check(!offDump.http && !offDump.https && !offDump.socks, 'all-disabled dump yields nothing', offDump);
 
   console.log('\n[P2] selection order');
+  // These fixtures declare ports nothing is listening on; liveness checking is
+  // exercised on its own in P2b below.
+  process.env.AGENT_BRIDGE_VERIFY_PROXY = '0';
   process.env.AGENT_BRIDGE_SCUTIL_FILE = writeFixture('https.txt', SCUTIL_HTTPS);
   process.env.AGENT_BRIDGE_SNIFF = '0';
   resetProxyCache();
@@ -211,6 +214,33 @@ try {
   resetProxyCache();
   info = await primeProxy();
   check(info.source === 'env:HTTPS_PROXY' && info.env.HTTPS_PROXY === 'http://127.0.0.1:4444', 'inherited env respected', info);
+  delete process.env.HTTPS_PROXY;
+
+  console.log('\n[P2b] stale declared proxy is skipped');
+  delete process.env.AGENT_BRIDGE_VERIFY_PROXY;
+  const live = http.createServer((req, res) => res.end('ok'));
+  await new Promise((resolve) => live.listen(0, '127.0.0.1', resolve));
+  const livePort = live.address().port;
+  const dumpFor = (port) => `HTTPSEnable : 1
+HTTPSPort : ${port}
+HTTPSProxy : 127.0.0.1
+HTTPEnable : 0
+SOCKSEnable : 0
+`;
+
+  process.env.AGENT_BRIDGE_SCUTIL_FILE = writeFixture('live.txt', dumpFor(livePort));
+  resetProxyCache();
+  info = await primeProxy();
+  check(info.source === 'system' && info.env.HTTPS_PROXY === `http://127.0.0.1:${livePort}`, 'live system proxy used', info);
+
+  await new Promise((resolve) => live.close(resolve));
+  process.env.AGENT_BRIDGE_SCUTIL_FILE = writeFixture('dead.txt', dumpFor(livePort));
+  process.env.HTTPS_PROXY = `http://127.0.0.1:${livePort}`;
+  resetProxyCache();
+  info = await primeProxy();
+  check(info.source === 'direct', 'dead proxy not trusted', info);
+  check(/not listening/.test(info.detail), 'stale value reported in detail', info.detail);
+  check(info.env.HTTPS_PROXY === undefined, 'stale value not exported to children', info.env);
   delete process.env.HTTPS_PROXY;
 
   console.log('\n[P3] real request through a real proxy, via a delegated task');
