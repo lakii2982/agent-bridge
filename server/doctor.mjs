@@ -7,7 +7,7 @@
 //
 // Exits 0 when everything it can check is healthy, 1 otherwise.
 
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -30,6 +30,7 @@ const VENDOR_HOSTS = [
   ['api.openai.com', 443, 'codex'],
   ['api.kimi.com', 443, 'kimi'],
   ['opencode.ai', 443, 'opencode'],
+  ['generativelanguage.googleapis.com', 443, 'antigravity'],
 ];
 
 const results = [];
@@ -47,22 +48,20 @@ function record(status, area, message, detail) {
 }
 
 function capture(bin, args, timeout = 15000) {
-  try {
-    const stdout = execFileSync(bin, args, {
-      timeout,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: childEnv(),
-      maxBuffer: 8 * 1024 * 1024,
-    });
-    return { ok: true, output: stdout };
-  } catch (error) {
-    return {
-      ok: false,
-      output: `${error.stdout ?? ''}${error.stderr ?? ''}`,
-      error: error.message,
-    };
-  }
+  // spawnSync, not execFileSync: some CLIs (agy among them) print their usage
+  // text to stderr and exit 0, which execFileSync drops on the success path.
+  const out = spawnSync(bin, args, {
+    timeout,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: childEnv(),
+    maxBuffer: 8 * 1024 * 1024,
+  });
+  return {
+    ok: out.status === 0 && !out.error,
+    output: `${out.stdout ?? ''}${out.stderr ?? ''}`,
+    error: out.error?.message ?? (out.status ? `exit code ${out.status}` : null),
+  };
 }
 
 function parseVersion(text) {
@@ -213,7 +212,7 @@ function checkAgents() {
   }
 
   if (available.length === 0) {
-    record('fail', 'agents', 'none of the four CLIs were found', 'Nothing can be delegated until at least one is installed.');
+    record('fail', 'agents', `none of the ${AGENT_IDS.length} supported CLIs were found`, `Looked for: ${AGENT_IDS.map((id) => AGENTS[id].bin).join(', ')}. Nothing can be delegated until at least one is installed.`);
   } else {
     record('ok', 'agents', `ready: ${available.join(', ')}`);
   }

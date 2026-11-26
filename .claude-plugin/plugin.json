@@ -1,7 +1,7 @@
 {
   "name": "agent-bridge",
-  "version": "0.3.0",
-  "description": "Delegate independent work to local agent CLIs (Codex, Kimi Code, OpenCode) as asynchronous external subagents.",
+  "version": "0.4.0",
+  "description": "Delegate independent work to local agent CLIs (Codex, Kimi Code, OpenCode, Antigravity) as asynchronous external subagents.",
   "author": {
     "name": "lakii2982"
   },
@@ -13,6 +13,8 @@
     "codex",
     "kimi",
     "opencode",
+    "antigravity",
+    "agy",
     "mcp"
   ]
 }

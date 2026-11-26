@@ -17,7 +17,7 @@ if (args.includes('--version')) {
 // Help text covering every flag the adapters rely on, so doctor's flag check can
 // be exercised end to end. MOCK_HELP_MISSING=--sandbox simulates upstream drift.
 if (args.includes('--help') || args.includes('-h')) {
-  const flags = ['--sandbox', '--json', '-o', '-p', '--output-format', '-S', '-m', '--auto', '--format', '--session', '--continue', '--profile', 'resume'];
+  const flags = ['--sandbox', '--json', '-o', '-p', '--output-format', '-S', '-m', '--auto', '--format', '--session', '--continue', '--profile', 'resume', '--conversation', '--dangerously-skip-permissions', '--model', '--effort', '--agent'];
   const missing = (process.env.MOCK_HELP_MISSING ?? '').split(',').filter(Boolean);
   console.log(`Usage: ${name} [options]`);
   for (const flag of flags) {
@@ -35,6 +35,7 @@ function flagValue(flag) {
 function resolvePrompt() {
   switch (name) {
     case 'kimi': return flagValue('-p') ?? '';
+    case 'agy': return flagValue('-p') ?? '';
     case 'opencode': return args[1] ?? '';
     case 'codex':
     default: return args[args.length - 1] ?? '';
@@ -43,7 +44,7 @@ function resolvePrompt() {
 
 const prompt = resolvePrompt();
 const isResume =
-  args.includes('resume') || args.includes('-S') || args.includes('--session') || args.includes('--continue');
+  args.includes('resume') || args.includes('-S') || args.includes('--session') || args.includes('--continue') || args.includes('--conversation');
 
 function log(line) { process.stderr.write(line + '\n'); }
 
@@ -128,6 +129,21 @@ if (prompt.includes('__PROXY_CHECK__')) {
       console.log(JSON.stringify({ type: 'text', sessionID: 'ses_mock_123', part: { type: 'text', text: `MOCK-OPENCODE-${tag} answer for: ${prompt}` } }));
       console.log(JSON.stringify({ type: 'step_finish', sessionID: 'ses_mock_123' }));
       log('opencode progress');
+      break;
+    }
+    case 'agy': {
+      // Mirrors `agy -p ... --output-format json`: an init event, then one
+      // terminal result object carrying the answer, conversation id and usage.
+      console.log(JSON.stringify({ type: 'init', conversation_id: 'conv_mock_agy', model: 'mock-model', tools: ['read_file'] }));
+      console.log(JSON.stringify({
+        type: 'result',
+        status: 'SUCCESS',
+        response: `MOCK-AGY-${tag} answer for: ${prompt}`,
+        conversation_id: 'conv_mock_agy',
+        usage: { input_tokens: 11, output_tokens: 7, cache_read_tokens: 0 },
+        permission_mode: 'dangerously-skip-permissions',
+      }));
+      log('agy progress noise on stderr');
       break;
     }
     default:

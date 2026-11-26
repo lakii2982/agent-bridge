@@ -186,6 +186,97 @@ export const AGENTS = {
     },
   },
 
+  antigravity: {
+    id: 'antigravity',
+    label: 'Google Antigravity CLI (agy)',
+    bin: 'agy',
+    // No stable public URL for the headless reference; the binary's own
+    // `agy help` / `agy changelog` is the source of truth, and doctor re-reads
+    // --help on every run.
+    docs: 'https://antigravity.google',
+    resume: true,
+    strengths:
+      'Google Antigravity agent: Gemini/Claude models, built-in browser and computer tools, subagents and named agents; reasoning effort selectable per run.',
+    permissions:
+      '--dangerously-skip-permissions pre-approves every tool permission request, which is what unattended runs need. Do not rely on --mode auto for that: --mode picks the agent execution mode (accept-edits/auto/plan), not the approval prompt.',
+    quirks:
+      'Print mode is -p/--print. --output-format json prints one result object (status, response, conversation_id, usage; finished_reason appears only when a turn ended early). The CLI keeps a long-lived background daemon that inherits the environment of its first launch, so after a proxy client restarts it can keep a dead proxy port until the daemon is restarted — a stable proxy endpoint avoids this.',
+    helpProbes: [
+      {
+        args: ['--help'],
+        expect: ['-p', '--output-format', '--conversation', '--dangerously-skip-permissions', '--model', '--effort'],
+      },
+    ],
+
+    buildRun(ctx) {
+      const args = ['-p', ctx.prompt, '--output-format', 'json', '--dangerously-skip-permissions'];
+      if (ctx.model) args.push('--model', ctx.model);
+      if (ctx.agentName) args.push('--agent', ctx.agentName);
+      if (ctx.extraArgs?.length) args.push(...ctx.extraArgs);
+      return { args };
+    },
+
+    buildResume(ctx) {
+      if (ctx.sessionId) {
+        const args = ['--conversation', ctx.sessionId, '-p', ctx.prompt, '--output-format', 'json'];
+        args.push('--dangerously-skip-permissions');
+        if (ctx.model) args.push('--model', ctx.model);
+        if (ctx.agentName) args.push('--agent', ctx.agentName);
+        if (ctx.extraArgs?.length) args.push(...ctx.extraArgs);
+        return { args };
+      }
+      // No conversation id recorded (e.g. the previous run died before parsing):
+      // `--continue` resumes the most recent conversation in this directory.
+      const args = ['--continue', '-p', ctx.prompt, '--output-format', 'json', '--dangerously-skip-permissions'];
+      if (ctx.model) args.push('--model', ctx.model);
+      if (ctx.agentName) args.push('--agent', ctx.agentName);
+      if (ctx.extraArgs?.length) args.push(...ctx.extraArgs);
+      return { args };
+    },
+
+    parse({ stdout }) {
+      let sessionId = null;
+      let finalText = null;
+      let streamed = '';
+      let errorText = null;
+      for (const line of String(stdout).split('\n')) {
+        const event = tryJson(line);
+        if (!event) continue;
+        for (const key of ['conversation_id', 'conversationId', 'session_id', 'sessionId']) {
+          const value = event[key];
+          if (typeof value === 'string' && value) sessionId = sessionId ?? value;
+        }
+        if (event.conversation && typeof event.conversation.id === 'string') {
+          sessionId = sessionId ?? event.conversation.id;
+        }
+        const isResult = event.type === 'result';
+        const text = textOf(event.response) || textOf(event.result) || textOf(event.text) || textOf(event.output);
+        if (isResult && text) {
+          // The terminal result repeats the accumulated answer.
+          finalText = text;
+        } else if (text && event.type === 'step_update') {
+          streamed = text.length >= streamed.length ? text : streamed + text;
+        } else if (text && !event.type) {
+          finalText = finalText ?? text;
+        }
+        if (typeof event.error_message === 'string' && event.error_message) errorText = event.error_message;
+        else if (typeof event.error === 'string' && event.error) errorText = event.error;
+      }
+      return { text: finalText ?? streamed ?? errorText ?? '', sessionId };
+    },
+
+    authHint() {
+      // The CLI keeps its session under ~/.gemini/antigravity-cli (and its
+      // shared MCP/config under ~/.gemini/config); tokens live in the OS
+      // credential store, which we deliberately do not inspect.
+      const state = path.join(os.homedir(), '.gemini', 'antigravity-cli');
+      if (fs.existsSync(state)) {
+        return { state: 'likely', detail: `${state} exists (run \`agy\` once if prompts fail)` };
+      }
+      return { state: 'unknown', detail: 'no ~/.gemini/antigravity-cli; run `agy` and sign in first' };
+    },
+  },
+
   opencode: {
     id: 'opencode',
     label: 'OpenCode',

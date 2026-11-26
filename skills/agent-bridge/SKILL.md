@@ -1,13 +1,13 @@
 ---
 name: agent-bridge
-description: Delegate independent work to the user's locally installed agent CLIs (Codex, Kimi Code, OpenCode) as asynchronous external subagents. Use when a task is self-contained, long-running, or better handled by another vendor's model or toolchain — or when several independent jobs could run in parallel.
+description: Delegate independent work to the user's locally installed agent CLIs (Codex, Kimi Code, OpenCode, Antigravity) as asynchronous external subagents. Use when a task is self-contained, long-running, or better handled by another vendor's model or toolchain — or when several independent jobs could run in parallel.
 ---
 
 # Delegating work to local agent CLIs
 
 `agent-bridge` exposes the user's own installed CLIs as asynchronous subagents:
-`codex`, `kimi`, `opencode`. Each job runs detached on the user's machine,
-in full-autonomy mode, with its own task id.
+`codex`, `kimi`, `opencode`, `antigravity` (`agy`). Each job runs detached on the
+user's machine, in full-autonomy mode, with its own task id.
 
 Two things make this different from the built-in `Agent` tool:
 
@@ -40,6 +40,7 @@ Delegating a five-line edit costs more than doing it.
 | `codex` | Surgical code changes, repo-wide refactors, patch-shaped output. Most predictable for "edit these files and stop". |
 | `kimi` | Very large context (up to 1M tokens), whole-repo understanding, long-horizon analysis. |
 | `opencode` | You need a specific model from a specific provider (`model: "provider/model"` or `"provider/model#variant"`) or a named agent (`agent_name`). |
+| `antigravity` | Google Antigravity: Gemini/Claude models, browser and computer tools, subagents. Pass `agent_name` for a named agent, or `extra_args: ["--effort","high"]` / `["--mode","plan"]` for per-run tuning. |
 
 When unsure, `codex` for code and `kimi` for reading/analysis.
 
@@ -85,7 +86,7 @@ duplicate.
 `resume_task {task_id, prompt}` continues the same CLI session — it keeps the
 agent's own context, so the follow-up can be short ("now add tests for the
 change"). It creates a **new** task id pointing at the same session. Supported by
-`codex`, `kimi`, and `opencode`; all three support it.
+`codex`, `kimi`, `opencode`, and `antigravity`; all four support it.
 
 Resume only works within the same working directory and while the vendor's
 session files still exist. For a different direction, delegate fresh instead.

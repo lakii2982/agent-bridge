@@ -91,7 +91,7 @@ try {
 
   console.log('\n[2] list_agents (probe)');
   const agents = await tool('list_agents', { probe: true });
-  check(agents.payload.availability.ready.length === 3, 'all three agents discovered', agents.payload.availability);
+  check(agents.payload.availability.ready.length === 4, 'all four agents discovered', agents.payload.availability);
   const codexEntry = agents.payload.agents.find((a) => a.agent === 'codex');
   check(codexEntry.version === 'codex 9.9.9-mock', 'version probe works', codexEntry);
   check(codexEntry.binary === path.join(MOCK_BIN, 'codex'), 'binary resolved via PATH', codexEntry.binary);
@@ -138,7 +138,43 @@ try {
   check(openResult.payload.result.includes('MOCK-OPENCODE-FRESH'), 'opencode parts parsed', openResult.payload.result);
   check(openResult.payload.session_id === 'ses_mock_123', 'opencode session id captured', openResult.payload.session_id);
 
-  console.log('\n[5] cancel a running task');
+  console.log('\n[5] antigravity (agy): result object -> conversation -> resume');
+  const agyTask = await tool('delegate_task', {
+    agent: 'antigravity',
+    prompt: 'summarise the repo',
+    cwd: PROJ,
+    model: 'mock-large',
+    extra_args: ['--effort', 'high'],
+  });
+  check(!agyTask.isError, 'antigravity delegation accepted', agyTask.payload);
+  const agyDone = await waitDone(agyTask.payload.task_id);
+  check(agyDone.status === 'succeeded', `agy task succeeded (${agyDone.status})`, agyDone);
+  check(agyDone.session_id === 'conv_mock_agy', 'agy conversation id captured', agyDone.session_id);
+
+  const agyResult = await tool('task_result', { task_id: agyTask.payload.task_id });
+  check(agyResult.payload.result.includes('MOCK-AGY-FRESH'), 'agy result.response parsed', agyResult.payload.result);
+  check(!agyResult.payload.result.includes('"usage"'), 'agy raw JSON envelope not returned as the answer', agyResult.payload.result);
+
+  const agyArgs = JSON.parse(fs.readFileSync(path.join(ROOT, 'state/tasks', agyTask.payload.task_id, 'task.json'), 'utf8')).args;
+  check(agyArgs.includes('--dangerously-skip-permissions'), 'agy runs pre-approved', agyArgs);
+  check(agyArgs.includes('--output-format') && agyArgs[agyArgs.indexOf('--output-format') + 1] === 'json', 'agy asks for json output', agyArgs);
+  check(agyArgs.includes('--model') && agyArgs.includes('mock-large'), 'agy model override forwarded', agyArgs);
+  check(agyArgs.includes('--effort') && agyArgs.includes('high'), 'agy extra_args forwarded verbatim', agyArgs);
+
+  const agyResume = await tool('resume_task', { task_id: agyTask.payload.task_id, prompt: 'now add tests' });
+  check(!agyResume.isError, 'agy resume_task accepted', agyResume.payload);
+  const agyResumed = await waitDone(agyResume.payload.task_id);
+  const agyResumedResult = await tool('task_result', { task_id: agyResume.payload.task_id });
+  check(agyResumed.status === 'succeeded', 'agy resumed task succeeded', agyResumed);
+  check(agyResumedResult.payload.result.includes('MOCK-AGY-FOLLOWUP'), 'agy resume reached the CLI as a follow-up', agyResumedResult.payload.result);
+  const agyResumeArgs = JSON.parse(fs.readFileSync(path.join(ROOT, 'state/tasks', agyResume.payload.task_id, 'task.json'), 'utf8')).args;
+  check(
+    agyResumeArgs.includes('--conversation') && agyResumeArgs[agyResumeArgs.indexOf('--conversation') + 1] === 'conv_mock_agy',
+    'agy resume continues the recorded conversation',
+    agyResumeArgs,
+  );
+
+  console.log('\n[6] cancel a running task');
   const slow = await tool('delegate_task', { agent: 'codex', prompt: 'long job __SLEEP__', cwd: PROJ });
   await sleep(1200);
   const cancel = await tool('cancel_task', { task_id: slow.payload.task_id });
@@ -151,7 +187,7 @@ try {
   }
   check(slowDone?.status === 'canceled', `cancel ended the task (${slowDone?.status})`, slowDone);
 
-  console.log('\n[6] error paths');
+  console.log('\n[7] error paths');
   const badAgent = await tool('delegate_task', { agent: 'nope', prompt: 'x' });
   check(badAgent.isError === true, 'unknown agent rejected', badAgent.text);
   const badCwd = await tool('delegate_task', { agent: 'codex', prompt: 'x', cwd: path.join(ROOT, 'definitely-missing-dir') });
@@ -163,7 +199,7 @@ try {
   const unknownMethod = await rpc('resources/list', {});
   check(unknownMethod.error?.code === -32601, 'unknown method -> -32601', unknownMethod.error);
 
-  console.log('\n[7] listing and logs');
+  console.log('\n[8] listing and logs');
   const statuses = await tool('task_status', {});
   check(statuses.payload.count >= 5, `task list populated (${statuses.payload.count})`);
   const log = await tool('task_log', { task_id: codexId, stream: 'stderr', tail_lines: 10 });

@@ -4,7 +4,7 @@
 
 Claude 自己的 shell 跑在隔离沙箱里，够不到你 Mac 上的二进制。这个插件自带一个跑在**宿主机**上的 MCP server，由它去 spawn 真正的 CLI，所以委托真的落在你的文件系统上，用的是别家模型。
 
-支持三个工具：`codex`、`kimi`（Kimi Code CLI）、`opencode`。
+支持四个工具：`codex`、`kimi`（Kimi Code CLI）、`opencode`、`antigravity`（Google Antigravity CLI，`agy`）。
 
 ## 一条命令装好
 
@@ -23,7 +23,7 @@ Claude 自己的 shell 跑在隔离沙箱里，够不到你 Mac 上的二进制�
 ## 架构
 
 ```
-Claude ⇄ MCP(stdio) ⇄ bridge.mjs ──spawn(detached)──► runner.mjs ──► codex / kimi / opencode
+Claude ⇄ MCP(stdio) ⇄ bridge.mjs ──spawn(detached)──► runner.mjs ──► codex / kimi / opencode / agy
                                                           │
                                                           └─► ~/.agent-bridge/tasks/<id>/
                                                                 task.json  stdout.log  stderr.log  result.md
@@ -37,13 +37,14 @@ Claude ⇄ MCP(stdio) ⇄ bridge.mjs ──spawn(detached)──► runner.mjs �
 
 ## 前置要求
 
-Node.js 18+。三个 CLI 按需装，缺哪个自检会直接说。
+Node.js 18+。四个 CLI 按需装，缺哪个自检会直接说。
 
 | Agent | 二进制 | 登录 |
 |---|---|---|
 | codex | `codex` | `codex login`，或 `CODEX_API_KEY` |
 | kimi | `kimi` | `kimi login`（设备码） |
 | opencode | `opencode` | `opencode auth login` |
+| antigravity | `agy` | 先手动跑一次 `agy` 交互式登录（凭据进系统钥匙串，本插件不读） |
 
 ## 接好线先自检
 
@@ -63,7 +64,7 @@ node ~/.claude/plugins/agent-bridge/server/doctor.mjs
 
 ## 代理是怎么解决的
 
-这是这套东西最容易翻车的地方，所以单独说。三个 CLI 都是 Node/Rust 程序，**不读 macOS 系统代理设置**，而 QuickQ 这类「系统代理 + 无 TUN」的模式对它们完全隐形。`server/lib/proxy.mjs` 分五层解决：
+这是这套东西最容易翻车的地方，所以单独说。四个 CLI 都是 Node/Rust/Go 程序，**不读 macOS 系统代理设置**，而 QuickQ 这类「系统代理 + 无 TUN」的模式对它们完全隐形。`server/lib/proxy.mjs` 分五层解决：
 
 1. **显式覆盖**：`AGENT_BRIDGE_PROXY=http://127.0.0.1:1087`；设成 `none` 可彻底关闭。
 2. **launchd**：读 `launchctl getenv`。QuickQ 每次启动都会换端口并写进 launchd，长驻的 app 却只在启动时拷一份 env，这一层拿的是**当前**的值。
@@ -80,6 +81,16 @@ node ~/.claude/plugins/agent-bridge/server/doctor.mjs
 - **设置 `NODE_USE_ENV_PROXY=1`**：Node 24+ 的内置 fetch 只有开了这个才认环境变量代理，其它运行时无副作用。
 
 如果系统只对外暴露 SOCKS，会如实报「HTTP-only 的 CLI 不会走它」，而不是假装成功。
+
+上面这套解决的是**每次 spawn 时现解析**的进程（agent-bridge 的 runner 就是），但有一类进程它管不到：**长驻进程的 env 在启动那一刻就固定了**。Antigravity 桌面端连同它的 `language_server`、以及 `agy` 的后台守护进程，都是只在第一次启动时拷一份代理值；QuickQ 一重启、端口一换，它们手里的端口就没人监听，表现成「模型请求全部超时，而浏览器一切正常」。重启应用能修，但每次 QuickQ 重启都要重启一次应用。
+
+所以本机装了**固定端口中转**（`~/Library/Application Support/AntigravityProxy/`，由 LaunchAgent 常驻并自愈）：
+
+- `proxy-relay.mjs` 监听 `127.0.0.1:18080`，**每条连接进来才去解析 QuickQ 的当前端口**（系统代理 → launchd → `lsof` 找 QuickQ 监听口，带存活校验），再转发；QuickQ 换端口、重启或退出都不影响这个地址（退出时转发自动退化为直连）。
+- `proxy-env.sh` 把 launchd 里的 `HTTP(S)_PROXY`（大小写都写）指向这个固定地址，并保证中转在跑；QuickQ 自己会往 launchd 写它当次的端口，脚本每分钟覆盖回来。
+- 于是任何时刻启动的进程拿到的都是一个**永远有效**的 URL，`proxy.mjs` 的 launchd 层也会直接采用它。
+
+切换地址后**已经在跑的应用**不会自己改 env，需要重启一次；之后 QuickQ 再怎么重启都不用管。
 
 ## 工具
 
@@ -107,10 +118,14 @@ node ~/.claude/plugins/agent-bridge/server/doctor.mjs
 | kimi 续聊 | `kimi -S <session_id> -p "<prompt>" --output-format stream-json` |
 | opencode | `opencode run "<prompt>" --auto --format json [-m provider/model] [--agent NAME]` |
 | opencode 续聊 | `opencode run ... --session <ses_id>`（无 id 时退化为 `--continue`） |
+| antigravity | `agy -p "<prompt>" --output-format json --dangerously-skip-permissions [--model M] [--agent NAME]` |
+| antigravity 续聊 | `agy --conversation <id> -p "<prompt>" --output-format json --dangerously-skip-permissions`（无 id 时退化为 `--continue`） |
 
 几处刻意的细节：codex 的 `--full-auto` 上游已废弃，改用 `--sandbox`；kimi 的 `-p` 不能和
 `--auto`/`--yolo` 同用（它本身就是自动档），所以没加；codex 在非 git 目录会拒绝运行，自动补
-`--skip-git-repo-check`；`codex exec resume` 不接受 `--sandbox`，续聊走 CLI 自己的沙箱配置。
+`--skip-git-repo-check`；`codex exec resume` 不接受 `--sandbox`，续聊走 CLI 自己的沙箱配置；
+`agy` 的无人值守开关是 `--dangerously-skip-permissions`（不是 `--mode auto`，后者选的是 agent
+执行模式），`--effort`、`--mode plan` 这类按需通过 `extra_args` 传。
 
 ## 环境变量
 
@@ -127,8 +142,8 @@ node ~/.claude/plugins/agent-bridge/server/doctor.mjs
 不需要真跑模型、不烧 token，用 mock CLI 覆盖协议、状态机与代理：
 
 ```bash
-./test/run.sh              # 三套全跑（78 项断言）
-./test/run.sh e2e          # 协议 / 解析 / 续聊 / 取消 / 错误路径（35）
+./test/run.sh              # 三套全跑（91 项断言）
+./test/run.sh e2e          # 协议 / 解析 / 续聊 / 取消 / 错误路径（48）
 ./test/run.sh resilience   # 失败 / 超时 / 孤儿任务 / 跨重启恢复（10）
 ./test/run.sh proxy        # 代理解析 / 选择顺序 / 存活校验 / 真实走代理的请求（33）
 ```
@@ -155,8 +170,8 @@ CLI 子进程）发一次请求，确认子进程拿到的 `HTTPS_PROXY` 真的�
 
 ## 已知边界
 
-- 只做了这三个 agent；`agy`（Antigravity CLI）的接入形状已确认（`agy -p ... --output-format json
-  --dangerously-skip-permissions`，`--conversation <id>` 续聊），加一个 adapter 即可。
 - 不做流式回传：目前是「跑完取结果 + 可看日志尾巴」。要实时推送得接 ACP 或各家 server API。
 - 输出解析基于各家当前 headless 文档；厂商改格式时 `doctor` 会先报 flag 漂移，解析类改动在
-  `adapters.mjs` 的 `parse()`。
+  `adapters.mjs` 的 `parse()`。`agy` 的 `--output-format json` 结果对象按 `status` / `response` /
+  `conversation_id` / `usage` 解析，并对 `result`、`text`、`output` 等别名做了兼容；万一字段再变，
+  runner 会把原始 stdout 当答案兜底。

@@ -30,7 +30,7 @@ import {
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER = path.join(HERE, 'runner.mjs');
-const VERSION = '0.3.0';
+const VERSION = '0.4.0';
 const MAX_RESULT_CHARS = 12000;
 
 ensureDirs();
@@ -469,7 +469,7 @@ const TOOLS = [
   {
     name: 'list_agents',
     description:
-      'List the local agent CLIs available for delegation (codex, kimi, opencode) with binary discovery, resume support, permission flags and guidance. Pass probe:true to also run --version and inspect local credential files.',
+      'List the local agent CLIs available for delegation (codex, kimi, opencode, antigravity) with binary discovery, resume support, permission flags and guidance. Pass probe:true to also run --version and inspect local credential files.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -502,7 +502,7 @@ const TOOLS = [
         title: { type: 'string', description: 'Short label for listings.' },
         agent_name: {
           type: 'string',
-          description: 'OpenCode only: named primary agent, e.g. "build" or "plan".',
+          description: 'OpenCode and Antigravity only: named agent, e.g. "build" or "plan".',
         },
         timeout_ms: {
           type: 'number',
@@ -559,7 +559,7 @@ const TOOLS = [
   {
     name: 'resume_task',
     description:
-      'Continue a finished task in the same agent session with a follow-up prompt. Creates a NEW task id linked to the same CLI session. Not supported by DeepSeek Harness (headless is one-shot).',
+      'Continue a finished task in the same agent session with a follow-up prompt. Creates a NEW task id linked to the same CLI session. Supported by every bundled agent (codex, kimi, opencode, antigravity).',
     inputSchema: {
       type: 'object',
       properties: {
