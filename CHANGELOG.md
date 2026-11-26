@@ -15,6 +15,7 @@
 ### 新增
 
 - `.claude/settings.json`：把 `agent-bridge` 加进 `disabledMcpjsonServers`。在本目录作为 Claude Code 工作目录开发时，`.mcp.json` 里的 server 定义（含只在插件模式下有效的 `${CLAUDE_PLUGIN_ROOT}`）会被当成项目级 MCP 配置，批准后会盖掉用户级注册；此文件让 Claude 在本目录拒绝加载它。
+- `docs/protocol-analysis.md` + `tools/acp-probe.mjs`：四个接入 agent 的协议现状盘点。agy / kimi / opencode 三家均有原生 ACP（stdio JSON-RPC，握手实测通过），codex 无原生 ACP、维持官方 `codex exec --json`。含 runner 改 ACP client 的迁移建议与开放问题清单。
 
 ## [0.4.0] - 2026-11-26
 
