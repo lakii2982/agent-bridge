@@ -20,6 +20,11 @@ for name in codex kimi opencode agy; do
 done
 
 export AB_TEST_ROOT="$ROOT"
+# Keep the real CLIs out of the run. paths.mjs asks the login shell for PATH,
+# which on a machine with the real codex/kimi/opencode/agy lists them ahead of
+# the mock directory, so the tests would delegate to real agents. Pointing SHELL
+# at nothing makes it fall back to our PATH, where the mocks come first.
+export SHELL=/nonexistent
 STATUS=0
 case "${1:-all}" in
   e2e)        node "$HERE/e2e.mjs" || STATUS=$? ;;
