@@ -1,0 +1,9 @@
+# macOS
+.DS_Store
+
+# Dependencies and build output (the plugin itself has none)
+node_modules/
+*.log
+
+# Per-machine Claude Code settings
+.claude/settings.local.json

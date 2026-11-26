@@ -12,13 +12,26 @@ Claude 自己的 shell 跑在隔离沙箱里，够不到你 Mac 上的二进制�
 ./install.sh
 ```
 
-装到 `~/.claude/plugins/agent-bridge`，设好权限，**然后自动跑一次全面自检**并打印接法。
-不会碰你的 MCP 配置，也不会碰任务历史。重复执行是原地更新。
+一次安装做三件事，重复执行是原地更新：
+
+| 装什么 | 落在哪 | 说明 |
+|---|---|---|
+| 插件文件 | `~/.claude/plugins/agent-bridge/` | 本目录的镜像（不含 `.git`） |
+| 技能 | `~/.claude/skills/agent-bridge/` | Claude 实际加载的是这份用户级副本，所以每次安装都把它和 `skills/agent-bridge/` 对齐 |
+| MCP server | `~/.claude.json` 里的 `mcpServers.agent-bridge`（用户级） | 没注册时用 `claude mcp add` 注册成 `/bin/sh <插件目录>/bin/launch.sh`；已经注册且指向本安装目录就不动它 |
+
+装完**自动跑一次全面自检**。不碰任务历史（`~/.agent-bridge`）。**已经在运行的会话继续用它启动时的那个 bridge 进程，
+新开一个会话才用上新版本。**
 
 ```bash
-./install.sh --target ~/somewhere        # 换目标目录
-./install.sh --no-doctor                 # 跳过自检
+./install.sh --target ~/somewhere   # 换目标目录
+./install.sh --no-doctor            # 跳过自检
+./install.sh --no-skill             # 不同步技能
+./install.sh --no-mcp               # 不动 MCP 注册，只报告现状
+./install.sh --re-register          # 已有的 agent-bridge 注册指向别处时，改成指向这次安装
 ```
+
+接别的 MCP 客户端：command 填 `/bin/sh`，args 填 `["<插件目录>/bin/launch.sh"]`。
 
 ## 架构
 
@@ -150,6 +163,49 @@ node ~/.claude/plugins/agent-bridge/server/doctor.mjs
 
 代理那套会在本机起一个**真实 HTTP 代理 + 目标服务器**，然后走完整链路（bridge → runner →
 CLI 子进程）发一次请求，确认子进程拿到的 `HTTPS_PROXY` 真的可用、`NO_PROXY` 真的带上了。
+
+整套测试是隔离的：mock 目录排在 PATH 最前，脚本还把 `SHELL` 指向空路径，所以本机装了真实的
+`codex` / `kimi` / `opencode` / `agy` 也不会被调用。
+
+## 项目维护
+
+源码只在本目录维护，用本地 git 管理，**不推远端**。装进 Claude 的是这里的镜像，不要再去改
+`~/.claude/plugins/agent-bridge`——下一次 `./install.sh` 会原样覆盖。
+
+```
+.
+├── .claude-plugin/plugin.json    插件清单（版本号在这里）
+├── .claude/settings.json         只禁用一件事（见下文「在本目录开发时」）
+├── .mcp.json                     插件模式下 MCP server 的定义
+├── bin/launch.sh                 MCP 入口：找到 node 后转给 bridge
+├── server/
+│   ├── bridge.mjs                MCP server（stdio）；VERSION 常量在这里
+│   ├── runner.mjs                每个任务一个进程：拉起 CLI、落盘结果
+│   ├── adapters.mjs              各 CLI 的参数、续聊、输出解析、登录探测
+│   ├── doctor.mjs                自检
+│   └── lib/                      paths（PATH 解析）· proxy（代理解析）· store（任务落盘）
+├── skills/agent-bridge/SKILL.md  给 Claude 看的使用说明
+├── test/                         mock CLI 测试
+└── install.sh                    安装
+```
+
+一轮改动的固定顺序：
+
+1. 改代码。
+2. `./test/run.sh` 全绿。
+3. `git commit`。
+4. `./install.sh`，新开会话验证。
+
+发版时版本号两处一起改（`.claude-plugin/plugin.json`、`server/bridge.mjs` 的 `VERSION`），在
+`CHANGELOG.md` 记一笔，打 `vX.Y.Z` 标签。`./install.sh` 的输出会写明装的是哪个版本、哪个提交、
+带不带未提交的改动。
+
+### 在本目录开发时
+
+`.mcp.json` 里的 `${CLAUDE_PLUGIN_ROOT}` 只在插件被加载时才有效。把本目录作为 Claude Code 的工作目录打开时，
+它会被当成项目级 MCP 配置：没批准时只是提示，批准了就会拿着 `${CLAUDE_PLUGIN_ROOT}` 的字面值去启动一个根本
+起不来的 server，还会盖掉用户级的注册（项目级优先级更高）。`.claude/settings.json` 把 `agent-bridge` 加进了
+`disabledMcpjsonServers`，让 Claude 在本目录工作时拒绝加载它，用户级注册照常生效。
 
 ## 排障
 
