@@ -6,10 +6,10 @@
 
 ### 变更
 
+- 安装方式改为本地插件市场：新增 `.claude-plugin/marketplace.json`（市场名 `agent-bridge-local`），`install.sh` 重写为 `claude plugin marketplace add` + `claude plugin install agent-bridge@agent-bridge-local`（用户级）。插件直接从本目录读取，改完代码新会话即生效，MCP server 和技能由插件自带，不再需要复制文件或手工注册。安装后插件和 MCP server 在桌面版的插件/MCP 界面可见（重启桌面版后）。
+- `install.sh` 默认清理旧安装器的三样遗留：用户级 `agent-bridge` MCP 注册、`~/.claude/plugins/agent-bridge/` 文件副本、`~/.claude/skills/agent-bridge/` 技能副本（插件已全包，留着会显示成重复项）。`--keep-legacy` 可保留。`--target`、`--no-skill`、`--no-mcp`、`--re-register` 随之移除。
 - 项目改为在本目录独立维护：本地 git，不推远端。此前的三个版本以快照形式导入为最初三个提交（`v0.2.0`、`v0.3.0`、`v0.4.0`），之后的改动从这里接着记。
-- `install.sh` 成为完整的本机安装：除了复制文件，还会把 `skills/agent-bridge` 同步到 Claude 的用户技能目录，并确认 `agent-bridge` 这个 MCP server 已注册（没有就注册）。此前这两步靠手工完成，用户级技能副本一度落后于插件。新增 `--no-skill`、`--no-mcp`、`--re-register`。
-- `install.sh`：目标目录不是 agent-bridge 安装时不再 `rsync --delete`，`--target` 写错也不会清空别的目录；输出里带上被安装的版本和提交。
-- `install.sh`：对 `claude mcp` 的调用改在 `/` 下执行，避免工作目录里的 `.mcp.json`（如本仓库自带的那份）干扰对注册的读取。
+- `install.sh`：对 `claude` CLI 的调用改在 `/` 下执行，避免工作目录里的 `.mcp.json`（如本仓库自带的那份）干扰对用户级注册的读取。
 - `test/run.sh` 默认把 `SHELL` 指向空路径：本机装了真实 CLI 时 mock 不再被登录 shell 的 PATH 盖掉。此前要手工写成 `SHELL=/nonexistent ./test/run.sh`。
 
 ### 新增

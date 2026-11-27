@@ -12,23 +12,21 @@ Claude 自己的 shell 跑在隔离沙箱里，够不到你 Mac 上的二进制�
 ./install.sh
 ```
 
-一次安装做三件事，重复执行是原地更新：
+一次安装做两件事，重复执行是幂等的：
 
-| 装什么 | 落在哪 | 说明 |
+| 做什么 | 落在哪 | 说明 |
 |---|---|---|
-| 插件文件 | `~/.claude/plugins/agent-bridge/` | 本目录的镜像（不含 `.git`） |
-| 技能 | `~/.claude/skills/agent-bridge/` | Claude 实际加载的是这份用户级副本，所以每次安装都把它和 `skills/agent-bridge/` 对齐 |
-| MCP server | `~/.claude.json` 里的 `mcpServers.agent-bridge`（用户级） | 没注册时用 `claude mcp add` 注册成 `/bin/sh <插件目录>/bin/launch.sh`；已经注册且指向本安装目录就不动它 |
+| 注册本地插件市场 | `claude plugin marketplace add <本目录>` | 市场名 `agent-bridge-local`，已存在就跳过 |
+| 安装插件 | `claude plugin install agent-bridge@agent-bridge-local`（用户级） | 插件直接**从本目录读取**，改完代码新会话即生效，不用重跑安装；MCP server 和技能都由插件自带（`.mcp.json`、`skills/`），不再需要手工注册或复制 |
+
+旧版安装器留下的三样东西（用户级 MCP 注册、`~/.claude/plugins/agent-bridge/` 文件副本、`~/.claude/skills/agent-bridge/` 技能副本）会被自动清掉——插件现在全包了，留着只会显示成重复项。想保留就加 `--keep-legacy`。
 
 装完**自动跑一次全面自检**。不碰任务历史（`~/.agent-bridge`）。**已经在运行的会话继续用它启动时的那个 bridge 进程，
-新开一个会话才用上新版本。**
+新开一个会话才用上新版本；桌面版要重启才能在插件/MCP 界面里看到它。**
 
 ```bash
-./install.sh --target ~/somewhere   # 换目标目录
-./install.sh --no-doctor            # 跳过自检
-./install.sh --no-skill             # 不同步技能
-./install.sh --no-mcp               # 不动 MCP 注册，只报告现状
-./install.sh --re-register          # 已有的 agent-bridge 注册指向别处时，改成指向这次安装
+./install.sh --no-doctor     # 跳过自检
+./install.sh --keep-legacy   # 保留旧安装器留下的文件副本和注册
 ```
 
 接别的 MCP 客户端：command 填 `/bin/sh`，args 填 `["<插件目录>/bin/launch.sh"]`。
@@ -169,12 +167,13 @@ CLI 子进程）发一次请求，确认子进程拿到的 `HTTPS_PROXY` 真的�
 
 ## 项目维护
 
-源码只在本目录维护，用本地 git 管理，**不推远端**。装进 Claude 的是这里的镜像，不要再去改
-`~/.claude/plugins/agent-bridge`——下一次 `./install.sh` 会原样覆盖。
+源码只在本目录维护，用本地 git 管理，**不推远端**。插件注册后直接从本目录读取，改完代码新开会话即生效；
+`./install.sh` 只负责登记/修复注册（以及清理旧安装器的遗留），不再是复制文件。
 
 ```
 .
 ├── .claude-plugin/plugin.json    插件清单（版本号在这里）
+├── .claude-plugin/marketplace.json  本地市场清单（install.sh 注册的就是它）
 ├── .claude/settings.json         只禁用一件事（见下文「在本目录开发时」）
 ├── .mcp.json                     插件模式下 MCP server 的定义
 ├── bin/launch.sh                 MCP 入口：找到 node 后转给 bridge
@@ -194,7 +193,7 @@ CLI 子进程）发一次请求，确认子进程拿到的 `HTTPS_PROXY` 真的�
 1. 改代码。
 2. `./test/run.sh` 全绿。
 3. `git commit`。
-4. `./install.sh`，新开会话验证。
+4. 新开会话验证（插件直接从本目录读取，不用重装；`./install.sh` 只在注册损坏或清理遗留时才需要重跑）。
 
 发版时版本号两处一起改（`.claude-plugin/plugin.json`、`server/bridge.mjs` 的 `VERSION`），在
 `CHANGELOG.md` 记一笔，打 `vX.Y.Z` 标签。`./install.sh` 的输出会写明装的是哪个版本、哪个提交、
