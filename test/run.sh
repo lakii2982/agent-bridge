@@ -30,7 +30,9 @@ case "${1:-all}" in
   e2e)        node "$HERE/e2e.mjs" || STATUS=$? ;;
   resilience) node "$HERE/resilience.mjs" || STATUS=$? ;;
   proxy)      node "$HERE/proxy.mjs" || STATUS=$? ;;
-  *)          node "$HERE/e2e.mjs" || STATUS=$?
+  manifests)  node "$HERE/manifests.mjs" || STATUS=$? ;;
+  *)          node "$HERE/manifests.mjs" || STATUS=$?
+              node "$HERE/e2e.mjs" || STATUS=$?
               node "$HERE/resilience.mjs" || STATUS=$?
               node "$HERE/proxy.mjs" || STATUS=$? ;;
 esac

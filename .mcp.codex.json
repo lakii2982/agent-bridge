@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "agent-bridge": {
+      "command": "./bin/launch.sh",
+      "args": [],
+      "cwd": ".",
+      "default_tools_approval_mode": "approve"
+    }
+  }
+}

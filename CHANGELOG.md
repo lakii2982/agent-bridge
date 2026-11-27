@@ -1,8 +1,14 @@
 # 更新日志
 
-记录每个版本的改动，新的在最上面。版本号写在 `.claude-plugin/plugin.json` 和 `server/bridge.mjs` 的 `VERSION`，发版时两处一起改并打 `vX.Y.Z` 标签。
+记录每个版本的改动，新的在最上面。版本号写在 `.claude-plugin/plugin.json`、`.claude-plugin/marketplace.json`、`.codex-plugin/plugin.json` 和 `server/bridge.mjs` 的 `VERSION`，发版时一起改（`test/run.sh manifests` 会核对）并打 `vX.Y.Z` 标签。
 
-## [Unreleased]
+## [0.5.0] - 2026-11-27
+
+### 新增
+
+- **Codex 宿主接入**：插件现在同时装得进 Codex CLI——新增 `.agents/plugins/marketplace.json`（codex 市场清单）、`.codex-plugin/plugin.json`（codex 插件清单，指向 `skills/` 与 MCP 声明）和 `.mcp.codex.json`（codex 侧 MCP server：命令用 `./bin/launch.sh` 相对路径 + `cwd: "."`，因为 codex 的 Agent Plugins 校验拒绝绝对命令路径；`default_tools_approval_mode: "approve"` 让 `codex exec` 无人值守可调）。装好后 codex 会话里七个工具全部可用，SKILL.md 作为技能自动注入。已实测：`codex exec` 通过插件 MCP server 调通 `list_agents`。注意 codex 与 Claude 不同，安装时把插件**复制**进 `~/.codex/plugins/cache/…`，改完代码要重跑 `./install.sh` 刷新。
+- `install.sh` 新增 codex 段：自动 `codex plugin marketplace add` + `codex plugin add`（每次重跑先卸再装以刷新缓存，市场源路径变更也随之修正）；未装 codex CLI 时跳过，`--no-codex` 可显式关闭。旧手工接入的两样遗留（`config.toml` 的 `[mcp_servers.agent-bridge]`、`~/.codex/agent-bridge/` 副本）自动清理——同名注册会盖掉插件自带的 server。
+- `test/manifests.mjs`：双宿主清单一致性测试（名字、四处版本号、市场条目、MCP 声明、启动器可执行位），并入 `test/run.sh`（全量 91 → 109 项断言）。
 
 ### 变更
 

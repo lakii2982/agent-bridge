@@ -6,26 +6,31 @@ Claude 自己的 shell 跑在隔离沙箱里，够不到你 Mac 上的二进制�
 
 支持四个工具：`codex`、`kimi`（Kimi Code CLI）、`opencode`、`antigravity`（Google Antigravity CLI，`agy`）。
 
+插件同时适配两个宿主：**Claude**（Claude Code / 桌面版）和 **Codex CLI**——同一份代码、同一个 MCP server，装到哪边，哪边就能用上全部七个工具去委托另外三家（包括委托 codex 自己）。
+
 ## 一条命令装好
 
 ```bash
 ./install.sh
 ```
 
-一次安装做两件事，重复执行是幂等的：
+一次安装做两件事（装了 Codex CLI 的话再加两件），重复执行是幂等的：
 
 | 做什么 | 落在哪 | 说明 |
 |---|---|---|
 | 注册本地插件市场 | `claude plugin marketplace add <本目录>` | 市场名 `agent-bridge-local`，已存在就跳过 |
 | 安装插件 | `claude plugin install agent-bridge@agent-bridge-local`（用户级） | 插件直接**从本目录读取**，改完代码新会话即生效，不用重跑安装；MCP server 和技能都由插件自带（`.mcp.json`、`skills/`），不再需要手工注册或复制 |
+| 注册 codex 市场 | `codex plugin marketplace add <本目录>` | 读 `.agents/plugins/marketplace.json`；没装 codex CLI 就跳过 |
+| 安装 codex 插件 | `codex plugin add agent-bridge@agent-bridge-local` | codex 会把插件**复制**进 `~/.codex/plugins/cache/…`（与 Claude 的就地读取不同），所以这一步每次重跑都会先卸再装，刷新缓存副本；清单在 `.codex-plugin/plugin.json`，MCP 声明在 `.mcp.codex.json`（codex 的 Agent Plugins 校验只接受 `./` 相对命令，且无人值守需要 `default_tools_approval_mode: "approve"`） |
 
-旧版安装器留下的三样东西（用户级 MCP 注册、`~/.claude/plugins/agent-bridge/` 文件副本、`~/.claude/skills/agent-bridge/` 技能副本）会被自动清掉——插件现在全包了，留着只会显示成重复项。想保留就加 `--keep-legacy`。
+旧版安装器留下的三样东西（用户级 MCP 注册、`~/.claude/plugins/agent-bridge/` 文件副本、`~/.claude/skills/agent-bridge/` 技能副本），以及更早手工接 codex 的两样（`~/.codex/config.toml` 里的 `[mcp_servers.agent-bridge]`、`~/.codex/agent-bridge/` 文件副本——同名会盖掉插件自带的 server）都会被自动清掉。想保留就加 `--keep-legacy`。
 
 装完**自动跑一次全面自检**。不碰任务历史（`~/.agent-bridge`）。**已经在运行的会话继续用它启动时的那个 bridge 进程，
-新开一个会话才用上新版本；桌面版要重启才能在插件/MCP 界面里看到它。**
+新开一个会话才用上新版本；桌面版要重启才能在插件/MCP 界面里看到它。codex 侧改了插件代码后要重跑 `./install.sh` 刷新缓存副本。**
 
 ```bash
 ./install.sh --no-doctor     # 跳过自检
+./install.sh --no-codex      # 跳过 codex 插件集成
 ./install.sh --keep-legacy   # 保留旧安装器留下的文件副本和注册
 ```
 
@@ -153,7 +158,8 @@ node ~/.claude/plugins/agent-bridge/server/doctor.mjs
 不需要真跑模型、不烧 token，用 mock CLI 覆盖协议、状态机与代理：
 
 ```bash
-./test/run.sh              # 三套全跑（91 项断言）
+./test/run.sh              # 四套全跑（109 项断言）
+./test/run.sh manifests    # 双宿主清单一致性：名字 / 版本 / MCP 声明（18）
 ./test/run.sh e2e          # 协议 / 解析 / 续聊 / 取消 / 错误路径（48）
 ./test/run.sh resilience   # 失败 / 超时 / 孤儿任务 / 跨重启恢复（10）
 ./test/run.sh proxy        # 代理解析 / 选择顺序 / 存活校验 / 真实走代理的请求（33）
@@ -172,10 +178,13 @@ CLI 子进程）发一次请求，确认子进程拿到的 `HTTPS_PROXY` 真的�
 
 ```
 .
-├── .claude-plugin/plugin.json    插件清单（版本号在这里）
-├── .claude-plugin/marketplace.json  本地市场清单（install.sh 注册的就是它）
+├── .claude-plugin/plugin.json    Claude 插件清单（版本号在这里）
+├── .claude-plugin/marketplace.json  Claude 本地市场清单（install.sh 注册的就是它）
+├── .codex-plugin/plugin.json     Codex 插件清单（skills / mcpServers 指针）
+├── .agents/plugins/marketplace.json  Codex 市场清单（codex plugin marketplace add 读它）
+├── .mcp.json                     Claude 插件模式下 MCP server 的定义（${CLAUDE_PLUGIN_ROOT}）
+├── .mcp.codex.json               Codex 侧 MCP 声明（./bin/launch.sh + cwd "."，工具预批准）
 ├── .claude/settings.json         只禁用一件事（见下文「在本目录开发时」）
-├── .mcp.json                     插件模式下 MCP server 的定义
 ├── bin/launch.sh                 MCP 入口：找到 node 后转给 bridge
 ├── server/
 │   ├── bridge.mjs                MCP server（stdio）；VERSION 常量在这里
@@ -183,9 +192,9 @@ CLI 子进程）发一次请求，确认子进程拿到的 `HTTPS_PROXY` 真的�
 │   ├── adapters.mjs              各 CLI 的参数、续聊、输出解析、登录探测
 │   ├── doctor.mjs                自检
 │   └── lib/                      paths（PATH 解析）· proxy（代理解析）· store（任务落盘）
-├── skills/agent-bridge/SKILL.md  给 Claude 看的使用说明
-├── test/                         mock CLI 测试
-└── install.sh                    安装
+├── skills/agent-bridge/SKILL.md  给宿主模型看的使用说明（两个宿主共用）
+├── test/                         mock CLI 测试 + 清单一致性测试
+└── install.sh                    安装（Claude + Codex 两个宿主）
 ```
 
 一轮改动的固定顺序：
@@ -193,9 +202,9 @@ CLI 子进程）发一次请求，确认子进程拿到的 `HTTPS_PROXY` 真的�
 1. 改代码。
 2. `./test/run.sh` 全绿。
 3. `git commit`。
-4. 新开会话验证（插件直接从本目录读取，不用重装；`./install.sh` 只在注册损坏或清理遗留时才需要重跑）。
+4. 新开会话验证（Claude 插件直接从本目录读取，不用重装；codex 侧要重跑 `./install.sh` 刷新缓存副本；`./install.sh` 在 Claude 侧只在注册损坏或清理遗留时才需要重跑）。
 
-发版时版本号两处一起改（`.claude-plugin/plugin.json`、`server/bridge.mjs` 的 `VERSION`），在
+发版时版本号四处一起改（`.claude-plugin/plugin.json`、`.claude-plugin/marketplace.json`、`.codex-plugin/plugin.json`、`server/bridge.mjs` 的 `VERSION`），`test/run.sh manifests` 会核对它们一致。在
 `CHANGELOG.md` 记一笔，打 `vX.Y.Z` 标签。`./install.sh` 的输出会写明装的是哪个版本、哪个提交、
 带不带未提交的改动。
 
