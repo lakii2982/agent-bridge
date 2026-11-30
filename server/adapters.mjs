@@ -1,13 +1,20 @@
 // Per-CLI adapters.
 //
-// One object per agent CLI, describing exactly how to (a) run a fresh job,
-// (b) continue an earlier session, (c) recover the final answer and session id
-// from its output, and (d) guess at authentication state. Everything here was
-// written against the vendors' published headless documentation — see `docs`.
+// One object per agent CLI. `protocol` picks the wire:
+//
+//   'acp'  — the CLI speaks the Agent Client Protocol natively; `acp.args`
+//            launches its stdio server and server/lib/acp.mjs drives the
+//            session. The exec builders (buildRun/buildResume/parse) remain as
+//            the automatic fallback when the ACP handshake fails.
+//   'exec' — one-shot headless invocation (codex: OpenAI's documented
+//            non-interactive mode; there is no native ACP entry point).
+//
+// Everything here was written against the vendors' published headless/ACP
+// documentation — see `docs` — and re-verified live by doctor.
 //
 // Permission handling is deliberately "full autonomy": these are unattended
-// runs, so anything that would block on an approval prompt is pre-approved.
-// Details per tool are noted in `permissions`.
+// runs. Over ACP the bridge auto-approves every session/request_permission;
+// per-CLI extras (launch flags, session modes) are noted in `permissions`.
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -59,12 +66,13 @@ export const AGENTS = {
     bin: 'codex',
     docs: 'https://developers.openai.com/codex/non-interactive',
     resume: true,
+    protocol: 'exec',
     strengths:
       'Strongest at surgical code changes and repo-wide refactors; writes a clean final message and reports token usage.',
     permissions:
       '--sandbox danger-full-access. Note --full-auto was removed upstream; the sandbox flag replaces it.',
     quirks:
-      'Refuses to run outside a git repository unless --skip-git-repo-check is passed (added automatically when needed).',
+      'No native ACP entry (only an experimental app-server); stays on the official `codex exec --json` headless protocol. Refuses to run outside a git repository unless --skip-git-repo-check is passed (added automatically when needed).',
     helpProbes: [
       { args: ['exec', '--help'], expect: ['--sandbox', '--json', '-o'] },
       { args: ['exec', 'resume', '--help'], expect: ['resume'] },
@@ -126,16 +134,24 @@ export const AGENTS = {
     id: 'kimi',
     label: 'Kimi Code CLI',
     bin: 'kimi',
-    docs: 'https://www.kimi.com/code/docs/en/kimi-code-cli/reference/kimi-command.html',
+    docs: 'https://www.kimi.com/code/docs/en/kimi-code-cli/reference/kimi-acp.html',
     resume: true,
+    protocol: 'acp',
+    acp: {
+      args: ['acp'],
+      // Unattended: set the session mode to yolo (auto-approve everything) on
+      // top of the bridge approving every permission request anyway.
+      mode: 'yolo',
+    },
     strengths:
-      'Very large context window (K-series up to 1M) and strong long-horizon agent behaviour; good for whole-repo analysis.',
+      'Very large context window (K-series up to 1M) and strong long-horizon agent behaviour; good for whole-repo analysis. ACP configOptions also offer GLM-5.3 models and a thinking level (low/high/max).',
     permissions:
-      '-p / --prompt is inherently non-interactive and uses auto approval. Do NOT pass --auto or --yolo: the CLI rejects them together with --prompt.',
+      'ACP: the bridge auto-approves session/request_permission and sets the session mode to yolo (session/set_mode).',
     quirks:
-      '--output-format stream-json emits one JSON object per line on stdout; reasoning stays on stderr. Exit code 4 means the session is held by another process.',
+      'ACP session/new exposes configOptions for model/thinking/mode; model values look like "kimi-code/k3". Exit code 4 (exec mode) means the session is held by another process.',
     helpProbes: [{ args: ['--help'], expect: ['-p', '--output-format', '-S', '-m'] }],
 
+    // Exec fallback (used only if the ACP handshake fails).
     buildRun(ctx) {
       const args = ['-p', ctx.prompt, '--output-format', 'stream-json'];
       if (ctx.model) args.push('-m', ctx.model);
@@ -195,19 +211,27 @@ export const AGENTS = {
     // --help on every run.
     docs: 'https://antigravity.google',
     resume: true,
+    protocol: 'acp',
+    acp: {
+      // --process-per-session isolates each delegated session in its own
+      // worker, which is what parallel delegation wants.
+      args: ['acp', '--dangerously-skip-permissions', '--process-per-session'],
+      agentArg: '--agent',
+    },
     strengths:
       'Google Antigravity agent: Gemini/Claude models, built-in browser and computer tools, subagents and named agents; reasoning effort selectable per run.',
     permissions:
-      '--dangerously-skip-permissions pre-approves every tool permission request, which is what unattended runs need. Do not rely on --mode auto for that: --mode picks the agent execution mode (accept-edits/auto/plan), not the approval prompt.',
+      'ACP launch flags: --dangerously-skip-permissions auto-approves tool requests inside the server; the bridge also auto-approves session/request_permission. Do not rely on --mode auto: --mode picks the agent execution mode, not the approval prompt.',
     quirks:
-      'Print mode is -p/--print. --output-format json prints one result object (status, response, conversation_id, usage; finished_reason appears only when a turn ended early). The CLI keeps a long-lived background daemon that inherits the environment of its first launch, so after a proxy client restarts it can keep a dead proxy port until the daemon is restarted — a stable proxy endpoint avoids this.',
+      'ACP server is `agy acp` (Gemini CLI codebase). The CLI keeps a long-lived background daemon that inherits the environment of its first launch, so after a proxy client restarts it can keep a dead proxy port until the daemon is restarted — a stable proxy endpoint avoids this.',
     helpProbes: [
       {
-        args: ['--help'],
-        expect: ['-p', '--output-format', '--conversation', '--dangerously-skip-permissions', '--model', '--effort'],
+        args: ['acp', '--help'],
+        expect: ['--dangerously-skip-permissions', '--process-per-session', '--agent'],
       },
     ],
 
+    // Exec fallback (used only if the ACP handshake fails).
     buildRun(ctx) {
       const args = ['-p', ctx.prompt, '--output-format', 'json', '--dangerously-skip-permissions'];
       if (ctx.model) args.push('--model', ctx.model);
@@ -281,15 +305,23 @@ export const AGENTS = {
     id: 'opencode',
     label: 'OpenCode',
     bin: 'opencode',
-    docs: 'https://opencode.ai/docs/cli/commands/',
+    docs: 'https://opencode.ai/docs/cli/acp/',
     resume: true,
+    protocol: 'acp',
+    acp: {
+      args: ['acp'],
+      // ACP mode starts a private server process (not the shared background
+      // service), so sessions are isolated per delegated task.
+    },
     strengths:
-      'Provider-agnostic: any model from any configured provider via -m provider/model, plus named agents via --agent.',
-    permissions: '--auto approves every permission request that is not explicitly denied.',
+      'Provider-agnostic: any model from any configured provider via ACP model selection (or -m provider/model in exec mode), plus named agents. BYOK models bypass subscription quotas entirely.',
+    permissions:
+      'ACP: the bridge auto-approves session/request_permission (allow-once/always offered with diffs).',
     quirks:
-      'Commands talk to a shared background server; --session <id> continues an exact session while --continue picks the most recent one in that directory.',
+      'ACP session/new returns a long provider/model configOption list; subagent sessions report through _meta "opencode/child-session-updates" and arrive as nested session/update notifications.',
     helpProbes: [{ args: ['run', '--help'], expect: ['--auto', '--format', '--session', '--continue'] }],
 
+    // Exec fallback (used only if the ACP handshake fails).
     buildRun(ctx) {
       const args = ['run', ctx.prompt, '--auto', '--format', 'json'];
       if (ctx.model) args.push('-m', ctx.model);
@@ -341,6 +373,56 @@ export const AGENTS = {
       return { state: 'unknown', detail: 'no opencode auth file; run `opencode auth login`' };
     },
   },
+
+  dsh: {
+    id: 'dsh',
+    label: 'DeepSeek Harness (dsh)',
+    bin: 'dsh',
+    docs: 'https://www.deepseek.com',
+    resume: true,
+    protocol: 'acp',
+    acp: {
+      // dsh boots an ordered profile stack; the `acp` profile serves ACP over
+      // stdio until the client disconnects.
+      args: ['--profile', 'acp'],
+    },
+    strengths:
+      'DeepSeek models over two billing channels (official API key or DeepSeek account balance): flash tiers are cheap and fast, v4-pro handles hard agentic coding; reasoning effort selectable per run (off/low/high/max). No 5-hour subscription window — good overflow lane.',
+    permissions:
+      'ACP: the bridge auto-approves session/request_permission.',
+    quirks:
+      'Launched as `dsh --profile acp`; profiles are patch-layer stacks under $DSH_HOME (~/.dsh). Model configOption values are JSON-array strings like ["deepseek-official","deepseek-v4-flash"] — pass a plain name ("deepseek-v4-pro") and the bridge matches it against the option list.',
+    helpProbes: [{ args: ['--profile', 'acp', '--help'], expect: ['Agent Client Protocol'] }],
+
+    // Exec fallback (used only if the ACP handshake fails): `dsh headless`
+    // answers one task and exits.
+    buildRun(ctx) {
+      const args = ['headless'];
+      if (ctx.extraArgs?.length) args.push(...ctx.extraArgs);
+      args.push(ctx.prompt);
+      return { args };
+    },
+
+    buildResume(ctx) {
+      // headless has no documented resume; continue over ACP or delegate fresh.
+      const args = ['headless'];
+      if (ctx.extraArgs?.length) args.push(...ctx.extraArgs);
+      args.push(ctx.prompt);
+      return { args };
+    },
+
+    parse({ stdout }) {
+      return { text: String(stdout).trim(), sessionId: null };
+    },
+
+    authHint() {
+      const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+      if (fs.existsSync(home)) {
+        return { state: 'likely', detail: `${home} exists (DeepSeek API key or account configured at first boot)` };
+      }
+      return { state: 'unknown', detail: 'no ~/.dsh directory; boot dsh once to configure a DeepSeek credential' };
+    },
+  },
 };
 
 export const AGENT_IDS = Object.keys(AGENTS);
@@ -353,4 +435,17 @@ export function getAgent(id) {
     );
   }
   return agent;
+}
+
+/**
+ * Launch args for an ACP session: the adapter's base args plus per-task
+ * extras (named agent, extra_args escape hatch). Model and mode do NOT go
+ * here — they are negotiated over the protocol (set_config_option/set_mode).
+ */
+export function buildAcpLaunch(agent, { agentName = null, extraArgs = [] } = {}) {
+  if (!agent.acp) throw new Error(`${agent.label} has no ACP launch configuration`);
+  const args = [...agent.acp.args];
+  if (agent.acp.agentArg && agentName) args.push(agent.acp.agentArg, agentName);
+  if (extraArgs?.length) args.push(...extraArgs);
+  return args;
 }

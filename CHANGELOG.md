@@ -2,6 +2,28 @@
 
 记录每个版本的改动，新的在最上面。版本号写在 `.claude-plugin/plugin.json`、`.claude-plugin/marketplace.json`、`.codex-plugin/plugin.json` 和 `server/bridge.mjs` 的 `VERSION`，发版时一起改（`test/run.sh manifests` 会核对）并打 `vX.Y.Z` 标签。
 
+## [0.6.0] - 2026-11-30
+
+### 新增
+
+- **全员 ACP 化**：kimi / opencode / antigravity 从各家私有 exec 格式迁到原生 ACP（Agent Client Protocol，stdio JSON-RPC）。新增 `server/lib/acp.mjs`——零依赖 ACP client：`initialize` → `session/new`（或续聊 `session/load` / `session/resume`）→ `session/prompt`，答案从 `session/update` 的 `agent_message_chunk` 累积；`session/request_permission` 全部自动批准（保持无人值守语义）；kimi 额外 `session/set_mode yolo`；模型经 `session/set_config_option` 下发（先按 configOptions 的 value/name 模糊匹配，如 dsh 传 `deepseek-v4-pro` 命中 `["deepseek-official","deepseek-v4-pro"]`）。依据与调研见 `docs/protocol-analysis.md`。
+- **第五家 agent：dsh（DeepSeek Harness）**：`dsh --profile acp` 原生 ACP（实测握手通过，DeepSeek 官方 API / 账号余额双通道，flash/v4-pro 模型与 off/low/high/max 推理档位走 configOptions）；exec 降级为 `dsh headless`。
+- **结构化进度**：ACP 的 tool_call / plan / permission / usage 事件以 JSON 行写进 stdout.log，`task_log` 实时可看；`stop_reason` 与 `usage` 落 task.json（为后续 usage_report 备数据）。ACP 会话 id 在 `session/new` 响应时即落盘——中途被杀也能 `resume_task`。
+- **自动降级**：ACP 握手失败（超时、AUTH_REQUIRED、协议错误）自动回退该家 exec 模式并在 stdout.log 留痕（task.json 记 `fallbackFrom: "acp"`）；`AGENT_BRIDGE_PROTOCOL=exec` 可全局强制 exec。四家的 exec 适配器全部保留为降级路径。
+- doctor 新增**真实 ACP 握手检查**（initialize + session/new，不发 prompt 不耗 token），网络检查加 `api.deepseek.com`。
+- `docs/orchestration.md`：协作架构设计——Claude 单入口编排、五家角色映射、额度最大化六策略、编排模式库、演进路线。
+
+### 变更
+
+- `delegate_task` 的 `model` 对 ACP 四家改走协议协商而非命令行参数；`agent_name` 在 ACP 下仅 antigravity 支持（`agy acp --agent`）。
+- agy 的 ACP 启动固定带 `--dangerously-skip-permissions --process-per-session`（每个委托会话独立 worker，并行更安全）。
+- task.json 不再截断 prompt 到 8000 字符（ACP 经 stdio 传 prompt，无命令行长度限制）。
+- e2e 重写为 ACP 主路径（mock CLI 新增 ACP server 人格：握手、configOptions、权限请求往返、历史回放、降级触发），全量 109 → 129 项断言。
+
+### 实测
+
+- 五家真机 doctor 全绿（含四家 ACP 握手）；dsh 真实冒烟：ACP 委派回答正确，`session/resume` 续聊记得上下文。
+
 ## [0.5.0] - 2026-11-27
 
 ### 新增

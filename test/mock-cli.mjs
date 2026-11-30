@@ -1,7 +1,16 @@
 #!/usr/bin/env node
 // Mock agent CLI used by the test suites. Behaviour keys off the invoked
-// basename (the tests symlink this file to codex/kimi/opencode), so the
-// adapters under test see realistic output shapes without running a real model.
+// basename (the tests symlink this file to codex/kimi/opencode/agy/dsh), so
+// the adapters under test see realistic output shapes without running a real
+// model.
+//
+// Two personalities:
+//   exec — the classic one-shot headless output (JSONL / stream-json / result
+//          object), used by codex and by the ACP agents' fallback path.
+//   acp  — when launched with `acp` (or `--profile acp` for dsh), speaks a
+//          minimal Agent Client Protocol server over stdio: initialize,
+//          session/new|load, session/prompt with session/update notifications
+//          and one session/request_permission round-trip.
 
 import fs from 'node:fs';
 import http from 'node:http';
@@ -17,7 +26,7 @@ if (args.includes('--version')) {
 // Help text covering every flag the adapters rely on, so doctor's flag check can
 // be exercised end to end. MOCK_HELP_MISSING=--sandbox simulates upstream drift.
 if (args.includes('--help') || args.includes('-h')) {
-  const flags = ['--sandbox', '--json', '-o', '-p', '--output-format', '-S', '-m', '--auto', '--format', '--session', '--continue', '--profile', 'resume', '--conversation', '--dangerously-skip-permissions', '--model', '--effort', '--agent'];
+  const flags = ['--sandbox', '--json', '-o', '-p', '--output-format', '-S', '-m', '--auto', '--format', '--session', '--continue', '--profile', 'resume', '--conversation', '--dangerously-skip-permissions', '--process-per-session', '--model', '--effort', '--agent', 'Agent Client Protocol'];
   const missing = (process.env.MOCK_HELP_MISSING ?? '').split(',').filter(Boolean);
   console.log(`Usage: ${name} [options]`);
   for (const flag of flags) {
@@ -25,6 +34,175 @@ if (args.includes('--help') || args.includes('-h')) {
   }
   process.exit(0);
 }
+
+// ---------------------------------------------------------------------------
+// ACP server personality
+// ---------------------------------------------------------------------------
+
+const isAcp = args.includes('acp') || (args[0] === '--profile' && args[1] === 'acp');
+
+if (isAcp) {
+  const sessionId = `acp_${name}_mock_1`;
+  let loaded = false;
+  let promptRequestId = null;
+  let permissionWaiter = null;
+  let buf = '';
+
+  const send = (msg) => process.stdout.write(`${JSON.stringify(msg)}\n`);
+  const update = (u) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: u } });
+
+  function handlePrompt(msg) {
+    const text = (msg.params?.prompt ?? []).map((b) => b.text ?? '').join('');
+    promptRequestId = msg.id;
+
+    const finishTurn = (perm) => {
+      if (text.includes('__SLEEP__')) {
+        // Never answer: the test cancels the task instead.
+        setTimeout(() => {}, 30000);
+        return;
+      }
+      update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking…' } });
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `MOCK-${name.toUpperCase()}-ACP-${loaded ? 'FOLLOWUP' : 'FRESH'} [perm:${perm}] ` } });
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `answer for: ${text}` } });
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+      promptRequestId = null;
+    };
+
+    update({ sessionUpdate: 'tool_call', toolCallId: 'tc1', title: 'mock tool', kind: 'execute', status: 'in_progress' });
+
+    if (text.includes('__NOPERMISSION__')) {
+      finishTurn('skipped');
+      return;
+    }
+    // Ask the client for permission and finish the turn once it answers.
+    permissionWaiter = finishTurn;
+    send({
+      jsonrpc: '2.0',
+      id: 'srv-perm-1',
+      method: 'session/request_permission',
+      params: {
+        sessionId,
+        toolCall: { toolCallId: 'tc1', title: 'mock tool' },
+        options: [
+          { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'allow_always', name: 'Always allow', kind: 'allow_always' },
+          { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+        ],
+      },
+    });
+    // Safety net: never hang the test if the client ignores the request.
+    setTimeout(() => {
+      if (permissionWaiter) {
+        const finish = permissionWaiter;
+        permissionWaiter = null;
+        finish('timeout');
+      }
+    }, 5000).unref?.();
+  }
+
+  process.stdin.on('data', (chunk) => {
+    buf += chunk;
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i).trim();
+      buf = buf.slice(i + 1);
+      if (!line) continue;
+      let msg;
+      try { msg = JSON.parse(line); } catch { continue; }
+
+      // Response to our permission request.
+      if (msg.id === 'srv-perm-1' && msg.method === undefined) {
+        const chosen = msg.result?.outcome?.optionId ?? 'none';
+        process.stderr.write(`permission answered: ${chosen}\n`);
+        if (permissionWaiter) {
+          const finish = permissionWaiter;
+          permissionWaiter = null;
+          finish(chosen);
+        }
+        continue;
+      }
+
+      switch (msg.method) {
+        case 'initialize':
+          send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              protocolVersion: 1,
+              agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {}, list: {} } },
+              agentInfo: { name: `${name}-mock-acp`, version: '9.9.9-mock' },
+            },
+          });
+          break;
+        case 'initialized':
+          break;
+        case 'session/new': {
+          if (String(msg.params?.cwd ?? '').endsWith('acp-fail')) {
+            send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'simulated ACP failure' } });
+            break;
+          }
+          send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              sessionId,
+              configOptions: [
+                {
+                  id: 'model', name: 'Model', category: 'model', type: 'select',
+                  currentValue: 'mock/default',
+                  options: [
+                    { value: 'mock/default', name: 'Mock Default' },
+                    { value: 'mock-large', name: 'Mock Large' },
+                  ],
+                },
+              ],
+              modes: {
+                currentModeId: 'default',
+                availableModes: [
+                  { id: 'default', name: 'Default' },
+                  { id: 'yolo', name: 'YOLO' },
+                ],
+              },
+            },
+          });
+          break;
+        }
+        case 'session/load':
+          loaded = true;
+          // History replay arrives BEFORE the load response; the client must
+          // not fold it into the next answer.
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'HISTORY-REPLAY-MARKER ' } });
+          send({ jsonrpc: '2.0', id: msg.id, result: {} });
+          break;
+        case 'session/set_mode':
+          process.stderr.write(`set_mode:${msg.params?.modeId}\n`);
+          send({ jsonrpc: '2.0', id: msg.id, result: {} });
+          break;
+        case 'session/set_config_option':
+          process.stderr.write(`set_config:${msg.params?.configId}=${msg.params?.value}\n`);
+          send({ jsonrpc: '2.0', id: msg.id, result: {} });
+          break;
+        case 'session/prompt':
+          handlePrompt(msg);
+          break;
+        case 'session/cancel':
+          if (promptRequestId !== null) {
+            send({ jsonrpc: '2.0', id: promptRequestId, result: { stopReason: 'cancelled' } });
+            promptRequestId = null;
+          }
+          break;
+        default:
+          if (msg.id !== undefined) {
+            send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `unknown method ${msg.method}` } });
+          }
+      }
+    }
+  });
+  process.stdin.on('end', () => process.exit(0));
+} else {
+// ---------------------------------------------------------------------------
+// exec personality (one-shot headless output)
+// ---------------------------------------------------------------------------
 
 function flagValue(flag) {
   const i = args.indexOf(flag);
@@ -37,6 +215,7 @@ function resolvePrompt() {
     case 'kimi': return flagValue('-p') ?? '';
     case 'agy': return flagValue('-p') ?? '';
     case 'opencode': return args[1] ?? '';
+    case 'dsh': return args[0] === 'headless' ? args[args.length - 1] : '';
     case 'codex':
     default: return args[args.length - 1] ?? '';
   }
@@ -146,9 +325,15 @@ if (prompt.includes('__PROXY_CHECK__')) {
       log('agy progress noise on stderr');
       break;
     }
+    case 'dsh': {
+      console.log(`MOCK-DSH-${tag} answer for: ${prompt}`);
+      log('dsh progress');
+      break;
+    }
     default:
       console.error('unknown mock', name);
       process.exit(2);
   }
   process.exit(0);
+}
 }

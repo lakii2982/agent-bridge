@@ -2,6 +2,8 @@
 
 > 实测日期 2026-11-26。本机版本：agy 1.5.17 · codex-cli 0.172.0 · kimi 2.8.0 · opencode 2.1.4。
 > 探测工具：[tools/acp-probe.mjs](../tools/acp-probe.mjs)（只发 initialize / session/new，不发 prompt，不消耗 token）。
+>
+> **状态更新（2026-11-30，v0.6.0）**：本文的迁移建议已落地——agy/kimi/opencode 已迁 ACP，并新增第五家 dsh（DeepSeek Harness，原生 ACP）；codex 按本文结论维持 exec。协作架构设计见 [orchestration.md](orchestration.md)。
 
 ## 结论
 

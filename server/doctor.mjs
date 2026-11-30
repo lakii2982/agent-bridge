@@ -13,7 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { AGENTS, AGENT_IDS } from './adapters.mjs';
+import { AGENTS, AGENT_IDS, buildAcpLaunch } from './adapters.mjs';
 import { childEnv, hostPath, which } from './lib/paths.mjs';
 import { canReach, primeProxy, proxyInfo } from './lib/proxy.mjs';
 
@@ -31,6 +31,7 @@ const VENDOR_HOSTS = [
   ['api.kimi.com', 443, 'kimi'],
   ['opencode.ai', 443, 'opencode'],
   ['generativelanguage.googleapis.com', 443, 'antigravity'],
+  ['api.deepseek.com', 443, 'dsh'],
 ];
 
 const results = [];
@@ -219,6 +220,75 @@ function checkAgents() {
   return available;
 }
 
+// Full ACP handshake per ACP-capable agent: initialize + session/new, never a
+// prompt, so it costs no tokens. Catches broken ACP entry points and expired
+// logins (servers answer AUTH_REQUIRED) before a real task does.
+async function checkAcpHandshake(agentId) {
+  const agent = AGENTS[agentId];
+  const binPath = which(agent.bin);
+  if (!binPath || agent.protocol !== 'acp') return;
+
+  const child = spawn(binPath, buildAcpLaunch(agent, {}), {
+    env: childEnv(),
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let buf = '';
+  let stderrBuf = '';
+  const waiters = new Map();
+  child.stderr.on('data', (d) => { stderrBuf += String(d); });
+  child.stdout.on('data', (d) => {
+    buf += String(d);
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i).trim();
+      buf = buf.slice(i + 1);
+      if (!line) continue;
+      try {
+        const msg = JSON.parse(line);
+        const waiter = waiters.get(msg.id);
+        if (waiter) { waiters.delete(msg.id); waiter(msg); }
+      } catch {
+        // banner noise
+      }
+    }
+  });
+
+  const request = (id, method, params) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`${method} timed out after 20s`)), 20000);
+      waiters.set(id, (msg) => {
+        clearTimeout(timer);
+        if (msg.error) reject(new Error(`${method}: ${msg.error.message ?? JSON.stringify(msg.error)}`));
+        else resolve(msg.result ?? {});
+      });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+
+  try {
+    const init = await request(1, 'initialize', {
+      protocolVersion: 1,
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+    });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'initialized', params: {} })}\n`);
+    const info = init.agentInfo ?? {};
+    const session = await request(2, 'session/new', { cwd: os.tmpdir(), mcpServers: [] });
+    const caps = init.agentCapabilities ?? {};
+    const resume = caps.loadSession ? 'session/load ✓' : caps.sessionCapabilities?.resume ? 'session/resume ✓' : 'no resume';
+    record(
+      'ok',
+      agentId,
+      `ACP handshake ok — ${info.name ?? 'unknown'} ${info.version ?? ''}`.trim(),
+      `session ${session.sessionId ?? '?'} · ${resume}`,
+    );
+  } catch (error) {
+    const tail = stderrBuf.trim().split('\n').slice(-3).join('\n');
+    record('fail', agentId, 'ACP handshake failed', `${error.message}${tail ? `\nstderr: ${tail}` : ''}`);
+  } finally {
+    try { child.kill('SIGTERM'); } catch { /* gone */ }
+    setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } }, 1500).unref?.();
+  }
+}
+
 async function runSmoke(agentId) {
   const agent = AGENTS[agentId];
   if (!agent) {
@@ -286,7 +356,10 @@ async function main() {
   await checkRuntime();
   await checkProxy();
   await checkBridgeBoots();
-  checkAgents();
+  const available = checkAgents();
+  for (const id of available) {
+    await checkAcpHandshake(id);
+  }
   if (smokeAgent) await runSmoke(smokeAgent);
 
   const failures = results.filter((r) => r.status === 'fail');

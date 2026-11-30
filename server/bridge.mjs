@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { AGENTS, AGENT_IDS, getAgent } from './adapters.mjs';
+import { AGENTS, AGENT_IDS, buildAcpLaunch, getAgent } from './adapters.mjs';
 import { childEnv, expandHome, hostPath, isGitRepo, which } from './lib/paths.mjs';
 import { primeProxy, proxyInfo } from './lib/proxy.mjs';
 import {
@@ -30,7 +30,7 @@ import {
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER = path.join(HERE, 'runner.mjs');
-const VERSION = '0.5.0';
+const VERSION = '0.6.0';
 const MAX_RESULT_CHARS = 12000;
 
 ensureDirs();
@@ -108,9 +108,12 @@ function summarize(task) {
     agent: task.agent,
     title: task.title ?? null,
     mode: task.mode ?? 'run',
+    protocol: task.protocol ?? null,
     status: task.status,
     exit_code: task.exitCode ?? null,
     session_id: task.sessionId ?? null,
+    stop_reason: task.stopReason ?? null,
+    usage: task.usage ?? null,
     cwd: task.cwd,
     created_at: task.createdAt,
     finished_at: task.finishedAt ?? null,
@@ -142,6 +145,7 @@ function toolListAgents(args = {}) {
       label: agent.label,
       available: Boolean(binPath),
       binary: binPath,
+      protocol: agent.protocol ?? 'exec',
       resume_supported: agent.resume,
       permissions: agent.permissions,
       strengths: agent.strengths,
@@ -225,6 +229,11 @@ function createTask({
     fs.mkdirSync(workCwd, { recursive: true, mode: 0o700 });
   }
 
+  // ACP is the default wire for agents that speak it; AGENT_BRIDGE_PROTOCOL=exec
+  // forces the one-shot headless path (escape hatch for ACP regressions).
+  const protocol =
+    process.env.AGENT_BRIDGE_PROTOCOL === 'exec' ? 'exec' : agent.protocol ?? 'exec';
+
   const ctx = {
     prompt: String(prompt),
     model: model || null,
@@ -244,6 +253,12 @@ function createTask({
   } else {
     built = agent.buildRun(ctx);
   }
+  // ACP agents also keep their exec args in task.json: the runner falls back
+  // to them when the ACP handshake fails. acpArgs is the ACP server launch line.
+  const acpArgs =
+    protocol === 'acp' && agent.acp
+      ? buildAcpLaunch(agent, { agentName: ctx.agentName, extraArgs: ctx.extraArgs })
+      : null;
 
   const timeout = Number.isFinite(Number(timeoutMs)) ? Math.max(0, Number(timeoutMs)) : 0;
 
@@ -251,14 +266,16 @@ function createTask({
     id,
     agent: agentId,
     title: title ? String(title).slice(0, 200) : null,
-    prompt: ctx.prompt.slice(0, 8000),
+    prompt: ctx.prompt,
     mode,
+    protocol,
     cwd: workCwd,
     model: ctx.model,
     binPath,
     args: built.args,
+    acpArgs,
     envExtra: built.env ?? {},
-    command: commandLine(binPath, built.args),
+    command: commandLine(binPath, acpArgs ?? built.args),
     timeoutMs: timeout,
     resultFile: paths.result,
     sessionId: mode === 'resume' ? sessionId : null,
@@ -469,7 +486,7 @@ const TOOLS = [
   {
     name: 'list_agents',
     description:
-      'List the local agent CLIs available for delegation (codex, kimi, opencode, antigravity) with binary discovery, resume support, permission flags and guidance. Pass probe:true to also run --version and inspect local credential files.',
+      'List the local agent CLIs available for delegation (codex, kimi, opencode, antigravity, dsh) with binary discovery, wire protocol (ACP or exec), resume support, permission flags and guidance. Pass probe:true to also run --version and inspect local credential files.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -502,7 +519,7 @@ const TOOLS = [
         title: { type: 'string', description: 'Short label for listings.' },
         agent_name: {
           type: 'string',
-          description: 'OpenCode and Antigravity only: named agent, e.g. "build" or "plan".',
+          description: 'Named agent where supported: Antigravity (--agent, ACP and exec); OpenCode exec fallback only.',
         },
         timeout_ms: {
           type: 'number',
@@ -559,7 +576,7 @@ const TOOLS = [
   {
     name: 'resume_task',
     description:
-      'Continue a finished task in the same agent session with a follow-up prompt. Creates a NEW task id linked to the same CLI session. Supported by every bundled agent (codex, kimi, opencode, antigravity).',
+      'Continue a finished task in the same agent session with a follow-up prompt. Creates a NEW task id linked to the same CLI session. Supported by every bundled agent (codex, kimi, opencode, antigravity, dsh); ACP agents resume over session/load.',
     inputSchema: {
       type: 'object',
       properties: {

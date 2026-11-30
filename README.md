@@ -4,7 +4,9 @@
 
 Claude 自己的 shell 跑在隔离沙箱里，够不到你 Mac 上的二进制。这个插件自带一个跑在**宿主机**上的 MCP server，由它去 spawn 真正的 CLI，所以委托真的落在你的文件系统上，用的是别家模型。
 
-支持四个工具：`codex`、`kimi`（Kimi Code CLI）、`opencode`、`antigravity`（Google Antigravity CLI，`agy`）。
+支持五个工具：`codex`、`kimi`（Kimi Code CLI）、`opencode`、`antigravity`（Google Antigravity CLI，`agy`）、`dsh`（DeepSeek Harness）。
+
+其中四家原生说 **ACP**（Agent Client Protocol）：bridge 作为 ACP client 驱动完整会话（`session/new` → `session/prompt`，进度走 `session/update`，续聊走 `session/load`/`session/resume`），权限请求由 bridge 自动批准。codex 没有原生 ACP，维持官方 `codex exec --json` headless 协议。ACP 握手失败时自动降级到该家的 exec 一次性模式。多入口协作与额度调度的设计见 [docs/orchestration.md](docs/orchestration.md)。
 
 插件同时适配两个宿主：**Claude**（Claude Code / 桌面版）和 **Codex CLI**——同一份代码、同一个 MCP server，装到哪边，哪边就能用上全部七个工具去委托另外三家（包括委托 codex 自己）。
 
@@ -39,21 +41,22 @@ Claude 自己的 shell 跑在隔离沙箱里，够不到你 Mac 上的二进制�
 ## 架构
 
 ```
-Claude ⇄ MCP(stdio) ⇄ bridge.mjs ──spawn(detached)──► runner.mjs ──► codex / kimi / opencode / agy
-                                                          │
+Claude ⇄ MCP(stdio) ⇄ bridge.mjs ──spawn(detached)──► runner.mjs ──ACP(stdio JSON-RPC)──► kimi / opencode / agy / dsh
+                                                          │         └────exec 一次性────► codex（及 ACP 降级）
                                                           └─► ~/.agent-bridge/tasks/<id>/
                                                                 task.json  stdout.log  stderr.log  result.md
 ```
 
 - **异步**：`delegate_task` 立刻返回 task_id，任务在独立进程组里跑，可多个并行。
 - **跨重启**：状态落盘，app 重开后照样取结果；runner 被强杀时状态自愈成 `interrupted`。
-- **可取消**：`cancel_task` 向进程组发 SIGTERM，连带 agent 自己起的子进程一起收掉。
-- **可续聊**：`resume_task` 用各家原生 session。
+- **可取消**：`cancel_task` 先走协议内 `session/cancel`，再向进程组发 SIGTERM 兜底，连带 agent 自己起的子进程一起收掉。
+- **可续聊**：`resume_task` 走 ACP `session/load`（或 `session/resume`）；ACP 会话 id 在 `session/new` 响应时即落盘，中途被杀也能续。
+- **可观测**：ACP 的 `session/update`（工具调用、计划、权限决定、usage）以结构化 JSON 行写进 stdout.log，`task_log` 实时可看。
 - 零依赖：只用 Node 标准库，不需要 `npm install`。
 
 ## 前置要求
 
-Node.js 18+。四个 CLI 按需装，缺哪个自检会直接说。
+Node.js 18+。五个 CLI 按需装，缺哪个自检会直接说。
 
 | Agent | 二进制 | 登录 |
 |---|---|---|
@@ -61,6 +64,7 @@ Node.js 18+。四个 CLI 按需装，缺哪个自检会直接说。
 | kimi | `kimi` | `kimi login`（设备码） |
 | opencode | `opencode` | `opencode auth login` |
 | antigravity | `agy` | 先手动跑一次 `agy` 交互式登录（凭据进系统钥匙串，本插件不读） |
+| dsh | `dsh` | 首次启动 `dsh` 时配置 DeepSeek API key 或账号（`~/.dsh`） |
 
 ## 接好线先自检
 
@@ -74,7 +78,8 @@ node ~/.claude/plugins/agent-bridge/server/doctor.mjs
 2. **代理** — 代理从哪来（系统/环境变量/显式/端口嗅探）、端口是否真的能连、loopback 是否已排除、各厂商 API 直连通不通。
 3. **MCP 自举** — 真的把 bridge 拉起来发一次 `initialize`，确认 server 能响应。
 4. **每个 CLI** — 二进制路径、`--version`、本地登录态，以及**拿它自己的 `--help` 逐条核对我适配器里用到的 flag**（厂商改接口时立刻暴露）。
-5. **可选冒烟** — `--smoke codex` 真跑一个一词任务，端到端验证鉴权与网络（会花一两个 token）。
+5. **ACP 握手** — 对四家 ACP agent 真发 `initialize` + `session/new`（不发 prompt，不耗 token），验证协议入口与登录态（未登录会返回 AUTH_REQUIRED）。
+6. **可选冒烟** — `--smoke codex` 真跑一个一词任务，端到端验证鉴权与网络（会花一两个 token）。
 
 退出码 0 表示能查的都正常。`--json` 给机器读，`--offline` 跳过外网探测。
 
@@ -126,22 +131,23 @@ node ~/.claude/plugins/agent-bridge/server/doctor.mjs
 
 全自动档位，无人值守。可以拿来审：
 
-| Agent | 命令 |
-|---|---|
-| codex | `codex exec [--skip-git-repo-check] --json --sandbox danger-full-access -o result.md [-m/--model M] "<prompt>"` |
-| codex 续聊 | `codex exec resume <thread_id> ... "<prompt>"` |
-| kimi | `kimi -p "<prompt>" --output-format stream-json [-m M]` |
-| kimi 续聊 | `kimi -S <session_id> -p "<prompt>" --output-format stream-json` |
-| opencode | `opencode run "<prompt>" --auto --format json [-m provider/model] [--agent NAME]` |
-| opencode 续聊 | `opencode run ... --session <ses_id>`（无 id 时退化为 `--continue`） |
-| antigravity | `agy -p "<prompt>" --output-format json --dangerously-skip-permissions [--model M] [--agent NAME]` |
-| antigravity 续聊 | `agy --conversation <id> -p "<prompt>" --output-format json --dangerously-skip-permissions`（无 id 时退化为 `--continue`） |
+| Agent | 主路径（ACP） | 降级路径（exec，握手失败时自动启用） |
+|---|---|---|
+| codex | —（无原生 ACP） | `codex exec [--skip-git-repo-check] --json --sandbox danger-full-access -o result.md [-m M] "<prompt>"`；续聊 `codex exec resume <thread_id> ...` |
+| kimi | `kimi acp` → session/new →（set_mode yolo、set_config_option model）→ session/prompt | `kimi -p "<prompt>" --output-format stream-json [-m M]`；续聊加 `-S <session_id>` |
+| opencode | `opencode acp` → 同上（私有 server 进程，非共享后台服务） | `opencode run "<prompt>" --auto --format json [-m provider/model] [--agent NAME]`；续聊 `--session <ses_id>` |
+| antigravity | `agy acp --dangerously-skip-permissions --process-per-session [--agent NAME]` → 同上 | `agy -p "<prompt>" --output-format json --dangerously-skip-permissions [--model M]`；续聊 `--conversation <id>` |
+| dsh | `dsh --profile acp` → 同上（模型/推理档位走 configOptions） | `dsh headless "<prompt>"`（无续聊） |
 
-几处刻意的细节：codex 的 `--full-auto` 上游已废弃，改用 `--sandbox`；kimi 的 `-p` 不能和
-`--auto`/`--yolo` 同用（它本身就是自动档），所以没加；codex 在非 git 目录会拒绝运行，自动补
-`--skip-git-repo-check`；`codex exec resume` 不接受 `--sandbox`，续聊走 CLI 自己的沙箱配置；
-`agy` 的无人值守开关是 `--dangerously-skip-permissions`（不是 `--mode auto`，后者选的是 agent
-执行模式），`--effort`、`--mode plan` 这类按需通过 `extra_args` 传。
+ACP 路径上模型与档位不走进程参数，而是会话协商：`session/set_config_option`（model）与
+`session/set_mode`（kimi 的 yolo）。`model` 参数先在各家的 configOptions 列表里按
+value/name 模糊匹配（比如 dsh 传 `deepseek-v4-pro` 会命中
+`["deepseek-official","deepseek-v4-pro"]`），匹配不到就原样下发。
+
+几处刻意的细节：codex 的 `--full-auto` 上游已废弃，改用 `--sandbox`；codex 在非 git 目录
+会拒绝运行，自动补 `--skip-git-repo-check`；`codex exec resume` 不接受 `--sandbox`，续聊走
+CLI 自己的沙箱配置；agy 的 `--mode auto` 选的是 agent 执行模式而非审批开关，无人值守要靠
+`--dangerously-skip-permissions` + bridge 自动批准 `session/request_permission`。
 
 ## 环境变量
 
@@ -152,15 +158,16 @@ node ~/.claude/plugins/agent-bridge/server/doctor.mjs
 | `AGENT_BRIDGE_PROXY` | 自动 | 显式代理 URL；`none` 关闭代理 |
 | `AGENT_BRIDGE_SNIFF` | 开 | 设 `0` 关闭端口嗅探 |
 | `AGENT_BRIDGE_VERIFY_PROXY` | 开 | 设 `0` 关闭代理存活校验（仅测试用） |
+| `AGENT_BRIDGE_PROTOCOL` | 自动 | 设 `exec` 强制全部走 exec 一次性模式（ACP 回归时的逃生门） |
 
 ## 测试
 
 不需要真跑模型、不烧 token，用 mock CLI 覆盖协议、状态机与代理：
 
 ```bash
-./test/run.sh              # 四套全跑（109 项断言）
+./test/run.sh              # 四套全跑（129 项断言）
 ./test/run.sh manifests    # 双宿主清单一致性：名字 / 版本 / MCP 声明（18）
-./test/run.sh e2e          # 协议 / 解析 / 续聊 / 取消 / 错误路径（48）
+./test/run.sh e2e          # 协议 / ACP / 解析 / 续聊 / 降级 / 取消 / 错误路径（68）
 ./test/run.sh resilience   # 失败 / 超时 / 孤儿任务 / 跨重启恢复（10）
 ./test/run.sh proxy        # 代理解析 / 选择顺序 / 存活校验 / 真实走代理的请求（33）
 ```
@@ -188,12 +195,13 @@ CLI 子进程）发一次请求，确认子进程拿到的 `HTTPS_PROXY` 真的�
 ├── bin/launch.sh                 MCP 入口：找到 node 后转给 bridge
 ├── server/
 │   ├── bridge.mjs                MCP server（stdio）；VERSION 常量在这里
-│   ├── runner.mjs                每个任务一个进程：拉起 CLI、落盘结果
-│   ├── adapters.mjs              各 CLI 的参数、续聊、输出解析、登录探测
-│   ├── doctor.mjs                自检
-│   └── lib/                      paths（PATH 解析）· proxy（代理解析）· store（任务落盘）
+│   ├── runner.mjs                每个任务一个进程：ACP 会话或 exec 一次性、落盘结果、握手失败降级
+│   ├── adapters.mjs              各 CLI 的协议（acp/exec）、启动参数、exec 解析、登录探测
+│   ├── doctor.mjs                自检（含每家 ACP 握手）
+│   └── lib/                      acp（ACP client）· paths（PATH 解析）· proxy（代理解析）· store（任务落盘）
 ├── skills/agent-bridge/SKILL.md  给宿主模型看的使用说明（两个宿主共用）
-├── test/                         mock CLI 测试 + 清单一致性测试
+├── docs/                         orchestration.md（协作架构与额度策略）· protocol-analysis.md（ACP 调研）
+├── test/                         mock CLI（含 mock ACP server）测试 + 清单一致性测试
 └── install.sh                    安装（Claude + Codex 两个宿主）
 ```
 
@@ -234,8 +242,9 @@ CLI 子进程）发一次请求，确认子进程拿到的 `HTTPS_PROXY` 真的�
 
 ## 已知边界
 
-- 不做流式回传：目前是「跑完取结果 + 可看日志尾巴」。要实时推送得接 ACP 或各家 server API。
-- 输出解析基于各家当前 headless 文档；厂商改格式时 `doctor` 会先报 flag 漂移，解析类改动在
-  `adapters.mjs` 的 `parse()`。`agy` 的 `--output-format json` 结果对象按 `status` / `response` /
-  `conversation_id` / `usage` 解析，并对 `result`、`text`、`output` 等别名做了兼容；万一字段再变，
-  runner 会把原始 stdout 当答案兜底。
+- ACP 进度是「结构化事件流写日志 + 跑完取结果」，不做逐 token 的实时推送；`task_log`
+  能看到 tool_call / plan / permission / usage 事件。
+- exec 降级路径的输出解析基于各家当前 headless 文档；厂商改格式时 `doctor` 会先报 flag
+  漂移，解析类改动在 `adapters.mjs` 的 `parse()`。ACP 路径不依赖各家的输出格式，天然免疫
+  这类漂移。
+- dsh 的 exec 降级（`dsh headless`）没有续聊能力；ACP 正常时续聊走 `session/resume`。

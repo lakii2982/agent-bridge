@@ -1,26 +1,35 @@
 ---
 name: agent-bridge
-description: Delegate independent work to the user's locally installed agent CLIs (Codex, Kimi Code, OpenCode, Antigravity) as asynchronous external subagents. Use when a task is self-contained, long-running, or better handled by another vendor's model or toolchain — or when several independent jobs could run in parallel.
+description: Delegate independent work to the user's locally installed agent CLIs (Codex, Kimi Code, OpenCode, Antigravity, DeepSeek Harness) as asynchronous external subagents. Use when a task is self-contained, long-running, or better handled by another vendor's model or toolchain — or when several independent jobs could run in parallel.
 ---
 
 # Delegating work to local agent CLIs
 
 `agent-bridge` exposes the user's own installed CLIs as asynchronous subagents:
-`codex`, `kimi`, `opencode`, `antigravity` (`agy`). Each job runs detached on the
-user's machine, in full-autonomy mode, with its own task id.
+`codex`, `kimi`, `opencode`, `antigravity` (`agy`), `dsh` (DeepSeek Harness).
+Each job runs detached on the user's machine, in full-autonomy mode, with its
+own task id.
+
+Four of the five speak **ACP** (Agent Client Protocol) natively — the bridge
+drives a real session (`session/new` → `session/prompt`, progress via
+`session/update`, resume via `session/load`/`session/resume`). `codex` stays on
+its official `codex exec --json` headless protocol. If an ACP handshake fails,
+the task automatically falls back to that CLI's exec mode.
 
 Two things make this different from the built-in `Agent` tool:
 
 - The subagent runs **outside** this session's sandbox, on the real filesystem,
-  under a different vendor's model. It never sees this conversation.
+  under a different vendor's model and **that vendor's subscription quota**. It
+  never sees this conversation.
 - A delegated job **outlives** this turn and survives an app restart. You get a
   task id back immediately and poll for the answer.
 
 ## Start here
 
 Call `list_agents` (optionally `{probe: true}`) before the first delegation in a
-session. It reports which binaries were found, their versions, captured auth
-hints, and each agent's permission flags. Never assume an agent exists.
+session. It reports which binaries were found, their wire protocol, versions,
+captured auth hints, and each agent's permission model. Never assume an agent
+exists.
 
 ## When to delegate
 
@@ -37,12 +46,34 @@ Delegating a five-line edit costs more than doing it.
 
 | Agent | Reach for it when |
 |---|---|
-| `codex` | Surgical code changes, repo-wide refactors, patch-shaped output. Most predictable for "edit these files and stop". |
-| `kimi` | Very large context (up to 1M tokens), whole-repo understanding, long-horizon analysis. |
-| `opencode` | You need a specific model from a specific provider (`model: "provider/model"` or `"provider/model#variant"`) or a named agent (`agent_name`). |
-| `antigravity` | Google Antigravity: Gemini/Claude models, browser and computer tools, subagents. Pass `agent_name` for a named agent, or `extra_args: ["--effort","high"]` / `["--mode","plan"]` for per-run tuning. |
+| `codex` | Surgical code changes, repo-wide refactors, patch-shaped output. Most predictable for "edit these files and stop". Reports token usage. |
+| `kimi` | Very large context (up to 1M tokens), whole-repo understanding, long-horizon analysis. ACP configOptions also offer GLM-5.3 models and thinking levels. |
+| `opencode` | You need a specific provider/model (`model: "provider/model"`). BYOK models here don't touch any subscription quota — the overflow lane. |
+| `antigravity` | Google Antigravity: Gemini/Claude models, browser and computer tools, subagents. Pass `agent_name` for a named agent. |
+| `dsh` | DeepSeek models, cheap and fast (flash) or strong (v4-pro), billed per token or account balance — no 5-hour subscription window. Good default for bulk work. |
 
-When unsure, `codex` for code and `kimi` for reading/analysis.
+When unsure: `codex` for code, `kimi` for reading/analysis, `dsh` for cheap
+bulk, `opencode` when a specific model is required.
+
+## Routing and quota (the orchestration playbook)
+
+The full design lives in `docs/orchestration.md` of the plugin repo; the short
+version:
+
+- **You are the scheduler.** There is no automatic router — pick the agent per
+  task from the table above, and spread independent tasks across vendors so the
+  five subscriptions act as five parallel quota lanes.
+- **Tier the work.** Mechanical/bulk tasks → `dsh` (flash) or `opencode` BYOK.
+  Hard, quality-critical tasks → `codex`, `dsh` v4-pro, or `antigravity` with
+  high effort. Keep Claude's own turns for decomposition, integration, review.
+- **Fall over, don't retry.** If a task fails with rate-limit/auth/quota errors
+  (check `error` and `stderr_tail`), re-delegate the same brief to a different
+  vendor instead of retrying the same one.
+- **Resume beats re-brief.** `resume_task` continues the vendor session with
+  its context intact — much cheaper than a fresh delegation that re-reads the
+  repo.
+- **Review across vendors.** For risky changes, have one vendor implement and
+  another review; different model families catch different mistakes.
 
 ## Writing the prompt
 
@@ -63,6 +94,9 @@ run in full-autonomy mode — nobody is watching for an approval prompt. Prefer 
 specific project directory over a home directory, and never point it at
 something that must not change.
 
+Parallel tasks that touch the same repository need separate working directories
+(or git worktrees) — two agents editing the same tree will race.
+
 Without `cwd`, the job runs in a scratch directory under the work root
 (`~/agent-bridge-work/<task_id>/`) and cannot see the user's project.
 
@@ -72,10 +106,12 @@ Without `cwd`, the job runs in a scratch directory under the work root
 
 1. `task_result {task_id, wait_ms: 60000}` — blocks up to a minute. This is the
    normal path; it returns as soon as the job finishes.
-2. `task_log {task_id, stream: "stderr", tail_lines: 40}` — when a job is taking
-   long or looks stuck, to see what it is actually doing.
+2. `task_log {task_id}` — ACP tasks log structured progress here
+   (`{"acp":"tool_call",...}` lines, permission decisions); `stream: "stderr"`
+   shows the CLI's own noise.
 3. `task_status {task_id}` — cheap state check, or omit `task_id` to list recent
-   jobs.
+   jobs. ACP tasks also report `stop_reason` and token `usage` when the vendor
+   sends them.
 
 Do not re-delegate the same work because a job is slow. One `task_result` with a
 generous `wait_ms` plus an occasional `task_log` is cheaper than spawning a
@@ -85,8 +121,9 @@ duplicate.
 
 `resume_task {task_id, prompt}` continues the same CLI session — it keeps the
 agent's own context, so the follow-up can be short ("now add tests for the
-change"). It creates a **new** task id pointing at the same session. Supported by
-`codex`, `kimi`, `opencode`, and `antigravity`; all four support it.
+change"). It creates a **new** task id pointing at the same session. All five
+agents support it (ACP agents via `session/load` or `session/resume`; codex via
+`codex exec resume`).
 
 Resume only works within the same working directory and while the vendor's
 session files still exist. For a different direction, delegate fresh instead.
@@ -95,13 +132,13 @@ session files still exist. For a different direction, delegate fresh instead.
 
 A task's `status` is `succeeded`, `failed`, `timeout`, `canceled`, or
 `interrupted`. For anything but success, read `error` and `stderr_tail` — they
-usually name the cause (missing auth, bad flag, missing repo). Common causes:
-the CLI is not logged in (`codex login`, `kimi login`, `opencode auth login`),
-or `codex` was pointed at a directory outside a git repo
+usually name the cause (missing auth, bad flag, rate limit). Common causes:
+the CLI is not logged in (`codex login`, `kimi login`, `opencode auth login`,
+or boot `dsh` once), or `codex` was pointed at a directory outside a git repo
 (it is handled automatically, but worth knowing).
 
 Report the failure to the user with the actual message rather than silently
-retrying a different agent.
+retrying a different agent — but do offer the fallback vendor as the fix.
 
 ## Network problems
 
@@ -116,8 +153,9 @@ user to set `AGENT_BRIDGE_PROXY` or run:
 node <plugin>/server/doctor.mjs
 ```
 
-The doctor also verifies that the flags in each adapter still exist in that CLI's
-`--help`, which is the fastest way to diagnose a post-upgrade breakage.
+The doctor performs a live ACP handshake per agent (initialize + session/new,
+no tokens spent) and verifies that the flags in each adapter still exist in that
+CLI's `--help`, which is the fastest way to diagnose a post-upgrade breakage.
 
 ## Boundaries
 
