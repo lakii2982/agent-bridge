@@ -27,6 +27,7 @@ import {
   updateTask,
   writeJsonAtomic,
 } from './lib/store.mjs';
+import { aggregateUsage, quotaHints } from './lib/usage.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER = path.join(HERE, 'runner.mjs');
@@ -137,9 +138,12 @@ function sleep(ms) {
 
 function toolListAgents(args = {}) {
   const probe = args.probe === true;
+  // Recent-history quota hints (last 7 days) straight from the task store.
+  const hints = quotaHints({ days: 7 });
   const agents = AGENT_IDS.map((id) => {
     const agent = AGENTS[id];
     const binPath = which(agent.bin);
+    const hint = hints[id] ?? null;
     const entry = {
       agent: id,
       label: agent.label,
@@ -151,6 +155,15 @@ function toolListAgents(args = {}) {
       strengths: agent.strengths,
       quirks: agent.quirks,
       docs: agent.docs,
+      quota_hint: {
+        window_days: 7,
+        tasks: hint?.tasks ?? 0,
+        succeeded: hint?.succeeded ?? 0,
+        failed: hint?.failed ?? 0,
+        failure_rate: hint?.failure_rate ?? null,
+        usage: hint?.usage ?? null,
+        hint: hint?.hint ?? null,
+      },
     };
     if (binPath && probe) {
       entry.version = probeVersion(binPath);
@@ -182,8 +195,8 @@ function toolListAgents(args = {}) {
       missing: agents.filter((a) => !a.available).map((a) => a.agent),
     },
     note: probe
-      ? 'Version and auth probes ran. Auth heuristics only inspect local credential files/env; run a small task to confirm.'
-      : 'Pass probe:true to also check --version and local auth files (slower).',
+      ? 'Version and auth probes ran. Auth heuristics only inspect local credential files/env; run a small task to confirm. quota_hint summarizes the last 7 days of task history (usage_report for the full breakdown).'
+      : 'Pass probe:true to also check --version and local auth files (slower). quota_hint summarizes the last 7 days of task history (usage_report for the full breakdown).',
   };
 }
 
@@ -478,6 +491,20 @@ function toolCancel(args = {}) {
   };
 }
 
+function toolUsageReport(args = {}) {
+  // Number(...) || 7 also maps 0/NaN to the default; then clamp to sane bounds.
+  const days = Math.min(730, Math.max(1, Math.round(Number(args.days) || 7)));
+  const granularity = args.granularity === 'week' ? 'week' : 'day';
+  let agent = null;
+  if (args.agent) {
+    if (!AGENT_IDS.includes(args.agent)) {
+      throw new Error(`unknown agent "${args.agent}". Available: ${AGENT_IDS.join(', ')}.`);
+    }
+    agent = args.agent;
+  }
+  return aggregateUsage({ days, granularity, agent });
+}
+
 // ---------------------------------------------------------------------------
 // MCP plumbing
 // ---------------------------------------------------------------------------
@@ -599,6 +626,30 @@ const TOOLS = [
       required: ['task_id'],
     },
   },
+  {
+    name: 'usage_report',
+    description:
+      'Aggregate delegated-task history by agent and day/week: task counts, success/failure, duration, and token usage leniently normalized across vendors (input/output/total; per-vendor shapes like codex turn.completed or ACP usage_update all map onto the same fields). Defaults to the last 7 days; adjust with days/granularity/agent. The same data backs the quota_hint on each list_agents entry.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        days: {
+          type: 'number',
+          description: 'Look back this many days (default 7, max 730).',
+        },
+        granularity: {
+          type: 'string',
+          enum: ['day', 'week'],
+          description: 'Bucket size (default day; weeks are ISO weeks).',
+        },
+        agent: {
+          type: 'string',
+          enum: AGENT_IDS,
+          description: 'Only include this agent.',
+        },
+      },
+    },
+  },
 ];
 
 const HANDLERS = {
@@ -609,6 +660,7 @@ const HANDLERS = {
   task_log: toolLog,
   resume_task: toolResume,
   cancel_task: toolCancel,
+  usage_report: toolUsageReport,
 };
 
 function send(message) {
@@ -646,7 +698,8 @@ async function handle(message) {
           instructions:
             'Delegates work to local agent CLIs installed on this machine. Use list_agents first to see what is available. ' +
             'delegate_task returns immediately with a task id; poll task_result (wait_ms) rather than re-delegating. ' +
-            'Every run is unattended and full-autonomy: agents can write files in the cwd you give them.',
+            'Every run is unattended and full-autonomy: agents can write files in the cwd you give them. ' +
+            'usage_report aggregates task history per agent (tasks, success rate, duration, tokens) — check it before spreading a batch across vendors.',
         });
 
       case 'notifications/initialized':

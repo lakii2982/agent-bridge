@@ -8,7 +8,7 @@ Claude 自己的 shell 跑在隔离沙箱里，够不到你 Mac 上的二进制�
 
 其中四家原生说 **ACP**（Agent Client Protocol）：bridge 作为 ACP client 驱动完整会话（`session/new` → `session/prompt`，进度走 `session/update`，续聊走 `session/load`/`session/resume`），权限请求由 bridge 自动批准。codex 没有原生 ACP，维持官方 `codex exec --json` headless 协议。ACP 握手失败时自动降级到该家的 exec 一次性模式。多入口协作与额度调度的设计见 [docs/orchestration.md](docs/orchestration.md)。
 
-插件同时适配两个宿主：**Claude**（Claude Code / 桌面版）和 **Codex CLI**——同一份代码、同一个 MCP server，装到哪边，哪边就能用上全部七个工具去委托另外三家（包括委托 codex 自己）。
+插件同时适配两个宿主：**Claude**（Claude Code / 桌面版）和 **Codex CLI**——同一份代码、同一个 MCP server，装到哪边，哪边就能用上全部八个工具去委托另外三家（包括委托 codex 自己）。
 
 ## 一条命令装好
 
@@ -51,7 +51,7 @@ Claude ⇄ MCP(stdio) ⇄ bridge.mjs ──spawn(detached)──► runner.mjs �
 - **跨重启**：状态落盘，app 重开后照样取结果；runner 被强杀时状态自愈成 `interrupted`。
 - **可取消**：`cancel_task` 先走协议内 `session/cancel`，再向进程组发 SIGTERM 兜底，连带 agent 自己起的子进程一起收掉。
 - **可续聊**：`resume_task` 走 ACP `session/load`（或 `session/resume`）；ACP 会话 id 在 `session/new` 响应时即落盘，中途被杀也能续。
-- **可观测**：ACP 的 `session/update`（工具调用、计划、权限决定、usage）以结构化 JSON 行写进 stdout.log，`task_log` 实时可看。
+- **可观测**：ACP 的 `session/update`（工具调用、计划、权限决定、usage）以结构化 JSON 行写进 stdout.log，`task_log` 实时可看；`stop_reason`/`usage`/`duration_ms` 落 task.json，`usage_report` 按 agent × 天/周聚合历史。
 - 零依赖：只用 Node 标准库，不需要 `npm install`。
 
 ## 前置要求
@@ -117,15 +117,17 @@ node ~/.claude/plugins/agent-bridge/server/doctor.mjs
 
 | 工具 | 作用 |
 |---|---|
-| `list_agents` | 发现可用 CLI、版本、登录态、代理状态、权限档位 |
+| `list_agents` | 发现可用 CLI、版本、登录态、代理状态、权限档位；每家带 7 天 `quota_hint`（任务数/失败率/用量一句话提示） |
 | `delegate_task` | 派活，立即返回 task_id（`agent`/`prompt` 必填，可选 `cwd`/`model`/`timeout_ms`） |
 | `task_status` | 单个任务状态，或省略 task_id 列出最近 20 个 |
 | `task_result` | 取结果，`wait_ms` 最多阻塞 120s |
 | `task_log` | 看 stdout/stderr 的实时尾巴 |
 | `resume_task` | 同一 session 里追问，返回新的 task_id |
 | `cancel_task` | 取消运行中的任务 |
+| `usage_report` | 按 agent × 天/周聚合历史任务：任务数、成功/失败、时长、token 用量（各家字段宽松归一化成 input/output/total），默认最近 7 天（`days`/`granularity`/`agent` 可调） |
 
 典型节奏：`delegate_task` → `task_result {wait_ms: 60000}` → 没完就再来一次或看 `task_log`。
+批量派活前可先 `usage_report`（或看 `list_agents` 的 `quota_hint`）：哪家最近失败率高、token 烧得猛，一眼可见。
 
 ## 实际执行的命令
 
@@ -165,9 +167,9 @@ CLI 自己的沙箱配置；agy 的 `--mode auto` 选的是 agent 执行模式�
 不需要真跑模型、不烧 token，用 mock CLI 覆盖协议、状态机与代理：
 
 ```bash
-./test/run.sh              # 四套全跑（129 项断言）
+./test/run.sh              # 四套全跑（147 项断言）
 ./test/run.sh manifests    # 双宿主清单一致性：名字 / 版本 / MCP 声明（18）
-./test/run.sh e2e          # 协议 / ACP / 解析 / 续聊 / 降级 / 取消 / 错误路径（68）
+./test/run.sh e2e          # 协议 / ACP / 解析 / 续聊 / 降级 / 取消 / usage_report / 错误路径（86）
 ./test/run.sh resilience   # 失败 / 超时 / 孤儿任务 / 跨重启恢复（10）
 ./test/run.sh proxy        # 代理解析 / 选择顺序 / 存活校验 / 真实走代理的请求（33）
 ```
@@ -198,7 +200,7 @@ CLI 子进程）发一次请求，确认子进程拿到的 `HTTPS_PROXY` 真的�
 │   ├── runner.mjs                每个任务一个进程：ACP 会话或 exec 一次性、落盘结果、握手失败降级
 │   ├── adapters.mjs              各 CLI 的协议（acp/exec）、启动参数、exec 解析、登录探测
 │   ├── doctor.mjs                自检（含每家 ACP 握手）
-│   └── lib/                      acp（ACP client）· paths（PATH 解析）· proxy（代理解析）· store（任务落盘）
+│   └── lib/                      acp（ACP client）· paths（PATH 解析）· proxy（代理解析）· store（任务落盘）· usage（历史聚合/用量归一化）
 ├── skills/agent-bridge/SKILL.md  给宿主模型看的使用说明（两个宿主共用）
 ├── docs/                         orchestration.md（协作架构与额度策略）· protocol-analysis.md（ACP 调研）
 ├── test/                         mock CLI（含 mock ACP server）测试 + 清单一致性测试

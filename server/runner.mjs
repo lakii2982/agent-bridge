@@ -113,7 +113,7 @@ function finish({ code = null, signal = null, error = null, result = null } = {}
   let text = result?.text ?? '';
   let sessionId = result?.sessionId ?? task.sessionId ?? null;
   const stopReason = result?.stopReason ?? null;
-  const usage = result?.usage ?? null;
+  let usage = result?.usage ?? null;
 
   if (!result) {
     // Exec path: recover the answer and session id from the CLI's own output.
@@ -121,6 +121,7 @@ function finish({ code = null, signal = null, error = null, result = null } = {}
       const parsed = agent.parse({ stdout: stdoutText, resultFile: resultFileText });
       if (parsed.text) text = parsed.text;
       if (parsed.sessionId) sessionId = parsed.sessionId;
+      if (parsed.usage) usage = parsed.usage;
     } catch (parseError) {
       error = error ?? `failed to parse agent output: ${parseError.message}`;
     }
@@ -168,7 +169,9 @@ function finish({ code = null, signal = null, error = null, result = null } = {}
     stopReason,
     usage,
     finishedAt: new Date().toISOString(),
-    durationMs: task.startedAt ? Date.now() - Date.parse(task.startedAt) : null,
+    // task.startedAt is not visible here (the object was read before this
+    // runner wrote it), so the clock start is captured in startedAtMs below.
+    durationMs: Math.max(0, Date.now() - startedAtMs),
     resultChars: text.length,
     error: failureNote,
     stderrTail: stderrTail || null,
@@ -198,7 +201,8 @@ process.on('SIGINT', () => {
   killChild('SIGTERM');
 });
 
-updateTask(id, { runnerPid: process.pid, startedAt: new Date().toISOString() });
+const startedAtMs = Date.now();
+updateTask(id, { runnerPid: process.pid, startedAt: new Date(startedAtMs).toISOString() });
 
 if (Number(task.timeoutMs) > 0) {
   timer = setTimeout(() => {

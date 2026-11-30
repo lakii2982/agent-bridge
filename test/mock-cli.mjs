@@ -64,6 +64,8 @@ if (isAcp) {
       update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking…' } });
       update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `MOCK-${name.toUpperCase()}-ACP-${loaded ? 'FOLLOWUP' : 'FRESH'} [perm:${perm}] ` } });
       update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `answer for: ${text}` } });
+      // camelCase on purpose: usage_report must normalize across vendors.
+      update({ sessionUpdate: 'usage_update', inputTokens: 100, outputTokens: 20 });
       send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
       promptRequestId = null;
     };
