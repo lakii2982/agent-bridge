@@ -88,8 +88,11 @@ try {
 
   const list = await rpc('tools/list', {});
   const names = (list.result?.tools ?? []).map((t) => t.name).sort();
-  check(names.length === 7, `tools/list exposes 7 tools (got ${names.length})`, names);
-  check(names.includes('delegate_task') && names.includes('resume_task'), 'expected tool names present');
+  check(names.length === 8, `tools/list exposes 8 tools (got ${names.length})`, names);
+  check(
+    names.includes('delegate_task') && names.includes('resume_task') && names.includes('usage_report'),
+    'expected tool names present',
+  );
 
   const ping = await rpc('ping', {});
   check(Boolean(ping.result), 'ping responds');
@@ -249,6 +252,84 @@ try {
   check(log.payload.text.includes('codex progress noise'), 'stderr log readable', log.payload.text);
   const artifacts = fs.readdirSync(path.join(ROOT, 'state/tasks', codexId));
   check(artifacts.includes('result.md') && artifacts.includes('stdout.log') && artifacts.includes('done'), 'task dir has artifacts', artifacts);
+
+  console.log('\n[10] usage_report aggregation over seeded history');
+  // Seed deterministic history straight into the task store: one 3-day-old
+  // codex task (OpenAI prompt/completion usage shape), one 10-day-old kimi
+  // task (total-only shape, outside the default 7-day window) and one running
+  // codex task. The mock runs from sections [3]-[7] provide the "today" data:
+  // codex exec turn.completed (10/5 tokens each), ACP usage_update camelCase
+  // (100/20), canceled/killed runs with no usage at all.
+  const dayKey = (offsetDays) => {
+    const d = new Date(Date.now() - offsetDays * 86400000);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  };
+  const seedTask = (id, patch) => {
+    const dir = path.join(ROOT, 'state/tasks', id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'task.json'), JSON.stringify({ id, createdAt: new Date().toISOString(), status: 'succeeded', ...patch }, null, 2));
+  };
+  seedTask('t_usagefix_mid', {
+    agent: 'codex', createdAt: new Date(Date.now() - 3 * 86400000).toISOString(),
+    durationMs: 45000, usage: { prompt_tokens: 1000, completion_tokens: 500 },
+  });
+  seedTask('t_usagefix_old', {
+    agent: 'kimi', createdAt: new Date(Date.now() - 10 * 86400000).toISOString(),
+    durationMs: 60000, usage: { totalTokens: 700 },
+  });
+  seedTask('t_usagefix_run', {
+    agent: 'codex', status: 'running', usage: { input_tokens: 400, output_tokens: 100 },
+  });
+  // ACP context-window shape (kimi sends only this): used/size, no billing fields.
+  seedTask('t_usagefix_ctx', {
+    agent: 'antigravity', usage: { sessionUpdate: 'usage_update', used: 34006, size: 1048576 },
+  });
+
+  const rep = await tool('usage_report', {});
+  check(!rep.isError, 'usage_report responds', rep.text);
+  check(rep.payload.window?.days === 7 && rep.payload.window?.granularity === 'day', 'default window is 7 days / day buckets', rep.payload.window);
+  check(rep.payload.totals?.tasks >= 12, `totals cover mock + seeded tasks (${rep.payload.totals?.tasks})`);
+  const codexRep = rep.payload.agents.find((a) => a.agent === 'codex');
+  check(codexRep?.tasks === 5, `codex aggregates all 5 in-window tasks (${codexRep?.tasks})`, codexRep);
+  check(codexRep?.usage?.input === 1420 && codexRep?.usage?.total === 2030, 'codex usage sums normalize snake_case turn.completed shapes', codexRep?.usage);
+  const midBucket = codexRep?.buckets?.find((b) => b.bucket === dayKey(3));
+  check(midBucket?.usage?.input === 1000, '3-day-old task lands in its own day bucket', codexRep?.buckets);
+  const kimiRep = rep.payload.agents.find((a) => a.agent === 'kimi');
+  check(kimiRep?.tasks === 4, `kimi counts only its 4 in-window tasks (${kimiRep?.tasks})`, kimiRep);
+  check(kimiRep?.usage?.input === 200 && kimiRep?.usage?.total === 240, 'kimi usage sums the camelCase ACP usage_update', kimiRep?.usage);
+  check(kimiRep?.tasks_missing_usage === 2, 'tasks without usage are counted, not silently summed', kimiRep);
+  const agyRep = rep.payload.agents.find((a) => a.agent === 'antigravity');
+  check(agyRep?.usage?.total === 120 + 34006, 'context-window usage (used/size) falls back to total', agyRep?.usage);
+  check(rep.payload.notes?.some((n) => n.includes('no usage data')), 'missing-usage note present', rep.payload.notes);
+
+  const rep2 = await tool('usage_report', { days: 2 });
+  check(!rep2.payload.agents.find((a) => a.agent === 'codex')?.buckets?.some((b) => b.bucket === dayKey(3)), 'days:2 excludes the 3-day-old task');
+
+  const rep3 = await tool('usage_report', { days: 30, granularity: 'week' });
+  const kimiWide = rep3.payload.agents.find((a) => a.agent === 'kimi');
+  check(kimiWide?.tasks === 5, 'days:30 brings the old task back', kimiWide);
+  check(kimiWide?.usage?.total === 940, 'total-only usage shape (totalTokens) normalized and summed', kimiWide?.usage);
+  check(
+    (rep3.payload.agents ?? []).every((a) => a.buckets.every((b) => /^\d{4}-W\d{2}$/.test(b.bucket))),
+    'week granularity buckets use ISO week labels',
+    rep3.payload.agents.map((a) => a.buckets.map((b) => b.bucket)),
+  );
+
+  const repDsh = await tool('usage_report', { agent: 'dsh' });
+  check(repDsh.payload.agents?.length === 1, 'agent filter narrows the report', repDsh.payload.agents);
+  check(
+    repDsh.payload.agents[0]?.usage?.total === 34006,
+    'usage_update sent after the turn response is still captured (late-usage fallback)',
+    repDsh.payload.agents[0]?.usage,
+  );
+  const repBad = await tool('usage_report', { agent: 'nope' });
+  check(repBad.isError === true, 'unknown agent rejected', repBad.text);
+
+  const agentsQuota = await tool('list_agents', {});
+  const codexQuota = agentsQuota.payload.agents.find((a) => a.agent === 'codex');
+  check(codexQuota?.quota_hint?.tasks === 5 && codexQuota?.quota_hint?.usage?.total === 2030, 'list_agents carries the 7-day quota hint', codexQuota?.quota_hint);
+  check(typeof codexQuota?.quota_hint?.failure_rate === 'number', 'quota hint exposes failure rate', codexQuota?.quota_hint);
 
   console.log(`\n=== ${pass} passed, ${fail} failed ===`);
 } catch (error) {

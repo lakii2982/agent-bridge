@@ -2,6 +2,23 @@
 
 记录每个版本的改动，新的在最上面。版本号写在 `.claude-plugin/plugin.json`、`.claude-plugin/marketplace.json`、`.codex-plugin/plugin.json` 和 `server/bridge.mjs` 的 `VERSION`，发版时一起改（`test/run.sh manifests` 会核对）并打 `vX.Y.Z` 标签。
 
+## [未发布]
+
+### 新增
+
+- **`usage_report` 工具**：按 agent × 天/周聚合任务历史——任务数、成功/失败（`by_status` 全量分布、`failure_rate` 按 failed+timeout+interrupted 除以已终态任务）、时长（合计与均值）、token 用量。各家 usage 字段宽松归一化成 `input`/`output`/`total`（snake_case/camelCase/OpenAI prompt-completion/仅 total 都认；缺 total 时按 input+output 补；实在只有 ACP 上下文窗口占用量 `used`/`size` 时以 `used` 兜底为 total——实测 kimi 只发这种，口径是上下文占用而非计费，仅作量级参考）。task.json 里仍存各家原始形状，归一化只发生在报表侧。默认最近 7 天，`days`（1–730）/`granularity`（day|week，ISO 周）/`agent` 可调；没有 usage 数据的任务单独计数并出注记，不静默当零。
+- **`list_agents` 配额提示**：每个 agent 条目新增 7 天 `quota_hint`（任务数、失败率、用量合计，外加一句话——`34 tasks in 7d, 21% failed, 56k tokens`，失败率 ≥34% 或用量 ≥2M tokens 时附「换条通道/分摊负载」建议），批量派活前一眼可比。
+
+### 修复
+
+- **`durationMs` 一直为 null**：runner 在写入 `startedAt` 之前就读了 task 对象，收尾时算不出时长。现在 runner 启动即记录时钟起点，`durationMs` 如实落盘（此前 79 个历史任务全是 null）。
+- **exec 路径不落 usage**：`codex exec` 的 `turn.completed` 事件里有 token 用量但从未进 task.json。codex 与 agy 的 exec 解析现在把 usage 带回来，随任务收尾落盘（ACP 路径此前已落）。
+- **ACP 迟到的 usage_update 会丢**：有的 vendor（实测 kimi）在 `session/prompt` 响应之后才发 usage 通知，`prompt()` 的早期快照拿不到。runner 收尾改为优先取 ACP client 的最新值（close 的宽限窗口足以让迟到通知进来）。
+
+### 测试
+
+- e2e 新增 usage_report 节：mock ACP server 补发 camelCase `usage_update`，加 4 条合成历史任务（3 天前 OpenAI 形状、10 天前仅 total 形状、running 无终态、ACP 上下文占用量 used/size），覆盖归一化、按天分桶、窗口过滤、周粒度、agent 过滤、缺数据注记与 list_agents 配额提示。全量 129 → 149 项断言。
+
 ## [0.6.0] - 2026-11-30
 
 ### 新增

@@ -103,6 +103,7 @@ export const AGENTS = {
     parse({ stdout, resultFile }) {
       let sessionId = null;
       let lastText = null;
+      let lastUsage = null;
       for (const line of String(stdout).split('\n')) {
         const event = tryJson(line);
         if (!event) continue;
@@ -114,9 +115,13 @@ export const AGENTS = {
         ) {
           lastText = event.item.text;
         }
+        // `codex exec --json` ends each turn with the token usage.
+        if (event.type === 'turn.completed' && event.usage && typeof event.usage === 'object') {
+          lastUsage = event.usage;
+        }
       }
       const fromFile = resultFile?.trim();
-      return { text: fromFile || lastText || '', sessionId };
+      return { text: fromFile || lastText || '', sessionId, usage: lastUsage };
     },
 
     authHint() {
@@ -263,6 +268,7 @@ export const AGENTS = {
       let finalText = null;
       let streamed = '';
       let errorText = null;
+      let lastUsage = null;
       for (const line of String(stdout).split('\n')) {
         const event = tryJson(line);
         if (!event) continue;
@@ -273,6 +279,8 @@ export const AGENTS = {
         if (event.conversation && typeof event.conversation.id === 'string') {
           sessionId = sessionId ?? event.conversation.id;
         }
+        // The terminal result event carries the run's token usage.
+        if (event.usage && typeof event.usage === 'object') lastUsage = event.usage;
         const isResult = event.type === 'result';
         const text = textOf(event.response) || textOf(event.result) || textOf(event.text) || textOf(event.output);
         if (isResult && text) {
@@ -286,7 +294,7 @@ export const AGENTS = {
         if (typeof event.error_message === 'string' && event.error_message) errorText = event.error_message;
         else if (typeof event.error === 'string' && event.error) errorText = event.error;
       }
-      return { text: finalText ?? streamed ?? errorText ?? '', sessionId };
+      return { text: finalText ?? streamed ?? errorText ?? '', sessionId, usage: lastUsage };
     },
 
     authHint() {

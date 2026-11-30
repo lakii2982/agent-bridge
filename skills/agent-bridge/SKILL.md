@@ -63,6 +63,12 @@ version:
 - **You are the scheduler.** There is no automatic router — pick the agent per
   task from the table above, and spread independent tasks across vendors so the
   five subscriptions act as five parallel quota lanes.
+- **Check the lanes before spreading a batch.** `usage_report` aggregates the
+  recent history per vendor (task counts, success/failure, duration, token
+  usage over the last N days, day or week buckets); each `list_agents` entry
+  carries the same summary as `quota_hint`. Route around a lane with a rising
+  failure rate or heavy token burn this week, and prefer a fresh lane for bulk
+  work.
 - **Tier the work.** Mechanical/bulk tasks → `dsh` (flash) or `opencode` BYOK.
   Hard, quality-critical tasks → `codex`, `dsh` v4-pro, or `antigravity` with
   high effort. Keep Claude's own turns for decomposition, integration, review.
