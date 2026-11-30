@@ -35,11 +35,17 @@ export function normalizeUsage(raw) {
     'output', 'output_token_count', 'generated_tokens',
   ]);
   const total = pickNumber(raw, ['total_tokens', 'totalTokens', 'total', 'tokens_total']);
+  // Last resort: ACP vendors (kimi among them) send a usage_update carrying only
+  // the context-window occupancy — {used, size}. It is not a billing figure, but
+  // it is the only token-ish magnitude those vendors report, so it becomes the
+  // total when nothing better exists.
+  const contextUsed = pickNumber(raw, ['used', 'tokens_used', 'context_used']);
   const usage = {};
   if (input !== null) usage.input = input;
   if (output !== null) usage.output = output;
   if (total !== null) usage.total = total;
   else if (input !== null || output !== null) usage.total = (input ?? 0) + (output ?? 0);
+  else if (contextUsed !== null) usage.total = contextUsed;
   return Object.keys(usage).length ? usage : null;
 }
 
@@ -221,16 +227,17 @@ function fmtTokens(n) {
   return String(n);
 }
 
-/** One short human-readable line per agent, or null when nothing is notable. */
+/** One short human-readable line per agent; always present when it has tasks. */
 function hintLine({ tasks, terminal, failed, failure_rate, usage }) {
   if (!tasks) return 'no tasks in the last 7 days';
-  const parts = [];
-  if (terminal >= 2 && failure_rate >= 0.34) {
-    parts.push(`high failure rate: ${failed}/${terminal} recent tasks failed`);
-  }
+  const parts = [`${tasks} task${tasks === 1 ? '' : 's'} in 7d`];
+  if (terminal > 0) parts.push(`${Math.round((failure_rate ?? 0) * 100)}% failed`);
   const total = usage?.total ?? 0;
-  if (total >= 2_000_000) parts.push(`heavy token usage: ${fmtTokens(total)} tokens this week`);
-  return parts.join('; ') || null;
+  if (total > 0) parts.push(`${fmtTokens(total)} tokens`);
+  let line = parts.join(', ');
+  if (terminal >= 2 && (failure_rate ?? 0) >= 0.34) line += ' — high failure rate, prefer another lane';
+  else if (total >= 2_000_000) line += ' — heavy usage, spread load';
+  return line;
 }
 
 /**

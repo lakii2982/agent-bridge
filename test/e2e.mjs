@@ -281,6 +281,10 @@ try {
   seedTask('t_usagefix_run', {
     agent: 'codex', status: 'running', usage: { input_tokens: 400, output_tokens: 100 },
   });
+  // ACP context-window shape (kimi sends only this): used/size, no billing fields.
+  seedTask('t_usagefix_ctx', {
+    agent: 'antigravity', usage: { sessionUpdate: 'usage_update', used: 34006, size: 1048576 },
+  });
 
   const rep = await tool('usage_report', {});
   check(!rep.isError, 'usage_report responds', rep.text);
@@ -295,6 +299,8 @@ try {
   check(kimiRep?.tasks === 4, `kimi counts only its 4 in-window tasks (${kimiRep?.tasks})`, kimiRep);
   check(kimiRep?.usage?.input === 200 && kimiRep?.usage?.total === 240, 'kimi usage sums the camelCase ACP usage_update', kimiRep?.usage);
   check(kimiRep?.tasks_missing_usage === 2, 'tasks without usage are counted, not silently summed', kimiRep);
+  const agyRep = rep.payload.agents.find((a) => a.agent === 'antigravity');
+  check(agyRep?.usage?.total === 120 + 34006, 'context-window usage (used/size) falls back to total', agyRep?.usage);
   check(rep.payload.notes?.some((n) => n.includes('no usage data')), 'missing-usage note present', rep.payload.notes);
 
   const rep2 = await tool('usage_report', { days: 2 });
@@ -311,7 +317,12 @@ try {
   );
 
   const repDsh = await tool('usage_report', { agent: 'dsh' });
-  check(repDsh.payload.agents?.length === 1 && repDsh.payload.agents[0]?.usage?.total === 120, 'agent filter narrows the report', repDsh.payload.agents);
+  check(repDsh.payload.agents?.length === 1, 'agent filter narrows the report', repDsh.payload.agents);
+  check(
+    repDsh.payload.agents[0]?.usage?.total === 34006,
+    'usage_update sent after the turn response is still captured (late-usage fallback)',
+    repDsh.payload.agents[0]?.usage,
+  );
   const repBad = await tool('usage_report', { agent: 'nope' });
   check(repBad.isError === true, 'unknown agent rejected', repBad.text);
 

@@ -67,6 +67,11 @@ if (isAcp) {
       // camelCase on purpose: usage_report must normalize across vendors.
       update({ sessionUpdate: 'usage_update', inputTokens: 100, outputTokens: 20 });
       send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+      // dsh reports usage only AFTER the turn response (real kimi behaves this
+      // way), pinning the runner's late-usage fallback. Context-window shape.
+      if (name === 'dsh') {
+        setTimeout(() => update({ sessionUpdate: 'usage_update', used: 34006, size: 1048576 }), 20);
+      }
       promptRequestId = null;
     };
 
@@ -200,7 +205,7 @@ if (isAcp) {
       }
     }
   });
-  process.stdin.on('end', () => process.exit(0));
+  process.stdin.on('end', () => setTimeout(() => process.exit(0), 120));
 } else {
 // ---------------------------------------------------------------------------
 // exec personality (one-shot headless output)

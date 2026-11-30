@@ -167,9 +167,9 @@ CLI 自己的沙箱配置；agy 的 `--mode auto` 选的是 agent 执行模式�
 不需要真跑模型、不烧 token，用 mock CLI 覆盖协议、状态机与代理：
 
 ```bash
-./test/run.sh              # 四套全跑（147 项断言）
+./test/run.sh              # 四套全跑（149 项断言）
 ./test/run.sh manifests    # 双宿主清单一致性：名字 / 版本 / MCP 声明（18）
-./test/run.sh e2e          # 协议 / ACP / 解析 / 续聊 / 降级 / 取消 / usage_report / 错误路径（86）
+./test/run.sh e2e          # 协议 / ACP / 解析 / 续聊 / 降级 / 取消 / usage_report / 错误路径（88）
 ./test/run.sh resilience   # 失败 / 超时 / 孤儿任务 / 跨重启恢复（10）
 ./test/run.sh proxy        # 代理解析 / 选择顺序 / 存活校验 / 真实走代理的请求（33）
 ```

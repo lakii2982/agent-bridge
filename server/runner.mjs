@@ -113,7 +113,11 @@ function finish({ code = null, signal = null, error = null, result = null } = {}
   let text = result?.text ?? '';
   let sessionId = result?.sessionId ?? task.sessionId ?? null;
   const stopReason = result?.stopReason ?? null;
-  let usage = result?.usage ?? null;
+  // ACP vendors may send their usage_update after the session/prompt response
+  // (kimi does); prompt() snapshotted usage too early in that case, so prefer
+  // the client's own latest value — by finish() time the close grace has let
+  // any late notification through.
+  let usage = acpClient?.usage ?? result?.usage ?? null;
 
   if (!result) {
     // Exec path: recover the answer and session id from the CLI's own output.
