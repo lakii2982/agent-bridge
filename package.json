@@ -1,0 +1,33 @@
+{
+  "name": "agent-bridge",
+  "version": "0.7.0",
+  "private": true,
+  "type": "module",
+  "description": "Delegate independent work to local agent CLIs (Codex, Claude Code, Kimi Code, OpenCode, Antigravity, DeepSeek Harness) as asynchronous external subagents over ACP or exec.",
+  "author": "lakii2982",
+  "license": "MIT",
+  "icon": "./assets/logo.svg",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "agent-bridge",
+    "mcp",
+    "acp",
+    "codex",
+    "claude",
+    "antigravity",
+    "kimi",
+    "opencode"
+  ],
+  "exports": {
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./assets/logo.svg",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
