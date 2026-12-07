@@ -1,5 +1,9 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { getAgent } from '../server/adapters.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN = path.resolve(HERE, '..');
@@ -7,14 +11,22 @@ const ROOT = process.env.AB_TEST_ROOT || '/tmp/agent-bridge-test';
 const MOCK_BIN = path.join(ROOT, 'bin');
 const PROJ = path.join(ROOT, 'proj');
 const ACP_FAIL = path.join(ROOT, 'acp-fail');
-import { spawn } from 'node:child_process';
-import fs from 'node:fs';
 
 const BRIDGE = path.join(PLUGIN, 'server', 'bridge.mjs');
+const CLAUDE_MOCK = path.join(MOCK_BIN, 'claude');
+const mockCli = fs.realpathSync(path.join(MOCK_BIN, 'mock-cli.mjs'));
+try {
+  fs.symlinkSync('mock-cli.mjs', CLAUDE_MOCK);
+} catch (error) {
+  if (error.code !== 'EEXIST') throw error;
+}
+if (fs.realpathSync(CLAUDE_MOCK) !== mockCli) throw new Error(`Unexpected Claude binary at ${CLAUDE_MOCK}`);
+fs.accessSync(CLAUDE_MOCK, fs.constants.X_OK);
 
 const env = {
   ...process.env,
   PATH: `${MOCK_BIN}:${process.env.PATH}`,
+  SHELL: '/nonexistent',
   AGENT_BRIDGE_HOME: path.join(ROOT, 'state'),
   AGENT_BRIDGE_WORK: path.join(ROOT, 'work'),
 };
@@ -83,6 +95,7 @@ try {
   console.log('\n[1] MCP handshake');
   const init = await rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
   check(init.result?.serverInfo?.name === 'agent-bridge', 'initialize returns serverInfo', init.result);
+  check(init.result?.serverInfo?.version === '0.7.0', 'initialize reports bridge version 0.7.0', init.result?.serverInfo);
   check(init.result?.protocolVersion === '2024-11-05', 'protocolVersion echoed');
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
 
@@ -99,7 +112,7 @@ try {
 
   console.log('\n[2] list_agents (probe)');
   const agents = await tool('list_agents', { probe: true });
-  check(agents.payload.availability.ready.length === 5, 'all five agents discovered', agents.payload.availability);
+  check(agents.payload.availability.ready.length === 6, 'all six agents discovered', agents.payload.availability);
   const codexEntry = agents.payload.agents.find((a) => a.agent === 'codex');
   check(codexEntry.version === 'codex 9.9.9-mock', 'version probe works', codexEntry);
   check(codexEntry.binary === path.join(MOCK_BIN, 'codex'), 'binary resolved via PATH', codexEntry.binary);
@@ -107,6 +120,9 @@ try {
   const kimiEntry = agents.payload.agents.find((a) => a.agent === 'kimi');
   check(kimiEntry.protocol === 'acp', 'kimi reports the ACP wire', kimiEntry.protocol);
   check(agents.payload.agents.some((a) => a.agent === 'dsh'), 'dsh is listed', agents.payload.agents.map((a) => a.agent));
+  const claudeEntry = agents.payload.agents.find((a) => a.agent === 'claude');
+  check(claudeEntry?.binary === CLAUDE_MOCK && claudeEntry.version === '2.1.337 (Claude Code)', 'claude binary and version discovered', claudeEntry);
+  check(claudeEntry?.protocol === 'exec', 'claude reports the exec wire', claudeEntry);
 
   console.log('\n[3] codex (exec): delegate -> result -> resume');
   const codexTask = await tool('delegate_task', { agent: 'codex', prompt: 'refactor the parser', cwd: PROJ, title: 'codex job' });
@@ -130,7 +146,74 @@ try {
   check(resumedResult.payload.result.includes('MOCK-CODEX-FOLLOWUP'), 'follow-up used resume path', resumedResult.payload.result);
   check(resumedResult.payload.session_id === 'th_mock_abc', 'session id carried across resume');
 
-  console.log('\n[4] kimi over ACP: prompt -> permission auto-approve -> resume via session/load');
+  console.log('\n[4] claude (exec): JSON result, stream-json resume, and CLI error');
+  const claudeTask = await tool('delegate_task', {
+    agent: 'claude', prompt: 'review the parser', cwd: PROJ, model: 'sonnet',
+    agent_name: 'reviewer', extra_args: ['--effort', 'medium'],
+  });
+  check(!claudeTask.isError, 'claude delegation accepted', claudeTask.payload);
+  const claudeId = claudeTask.payload.task_id;
+  const claudeDone = await waitDone(claudeId);
+  check(claudeDone.status === 'succeeded' && claudeDone.protocol === 'exec', 'claude task succeeded over exec', claudeDone);
+  check(claudeDone.session_id === 'claude-sess-001', 'claude session id captured', claudeDone.session_id);
+  const claudeArgs = readTaskJson(claudeId).args;
+  check(claudeArgs[claudeArgs.indexOf('--output-format') + 1] === 'json', 'claude defaults to JSON output', claudeArgs);
+  check(claudeArgs.includes('--dangerously-skip-permissions'), 'claude launches in unattended mode', claudeArgs);
+  check(
+    claudeArgs[claudeArgs.indexOf('--model') + 1] === 'sonnet' &&
+      claudeArgs[claudeArgs.indexOf('--agent') + 1] === 'reviewer' &&
+      claudeArgs[claudeArgs.indexOf('--effort') + 1] === 'medium',
+    'claude receives the model, named agent and extra arguments', claudeArgs,
+  );
+
+  const { payload: claudeResult } = await tool('task_result', { task_id: claudeId });
+  check(claudeResult.result?.trim() === 'MOCK-CLAUDE-FRESH answer for: review the parser', 'JSON result contains the Claude answer', claudeResult.result);
+  check(claudeResult.usage?.input_tokens === 120 && claudeResult.usage?.output_tokens === 45, 'claude token usage captured', claudeResult.usage);
+
+  const claudeResume = await tool('resume_task', {
+    task_id: claudeId, prompt: 'now suggest tests', extra_args: ['--output-format', 'stream-json', '--verbose'],
+  });
+  check(!claudeResume.isError, 'claude resume accepted', claudeResume.payload);
+  const claudeResumeId = claudeResume.payload.task_id;
+  const claudeResumed = await waitDone(claudeResumeId);
+  check(claudeResumed.status === 'succeeded' && claudeResumed.session_id === claudeDone.session_id, 'claude resumed the captured session', claudeResumed);
+  const claudeResumeArgs = readTaskJson(claudeResumeId).args;
+  check(claudeResumeArgs[claudeResumeArgs.indexOf('--resume') + 1] === claudeDone.session_id, 'claude receives the captured ID after --resume', claudeResumeArgs);
+  const { payload: claudeResumedResult } = await tool('task_result', { task_id: claudeResumeId });
+  check(claudeResumedResult.result?.trim() === 'MOCK-CLAUDE-FOLLOWUP answer for: now suggest tests', 'stream-json returns the terminal result', claudeResumedResult.result);
+  const { payload: claudeResumeLog } = await tool('task_log', { task_id: claudeResumeId, stream: 'stdout' });
+  check(claudeResumeLog.text?.includes('"type":"assistant"'), 'resumed run emitted stream-json events', claudeResumeLog.text);
+
+  const claude = getAgent('claude');
+  const verboseResult = claude.parse({ stdout: JSON.stringify([
+    { type: 'system', subtype: 'init' },
+    { type: 'result', session_id: 'claude-verbose-001', result: 'verbose answer' },
+  ]) });
+  check(verboseResult.text === 'verbose answer' && verboseResult.sessionId === 'claude-verbose-001', 'claude parses verbose JSON event arrays', verboseResult);
+
+  const { args: claudeContinueArgs } = claude.buildResume({ prompt: 'continue', cwd: PROJ });
+  check(claudeContinueArgs.includes('--continue') && !claudeContinueArgs.includes('--resume'), 'claude adapter uses --continue without a session ID', claudeContinueArgs);
+
+  const claudeFailure = await tool('delegate_task', { agent: 'claude', prompt: 'TRIGGER_CLAUDE_JSON_ERROR', cwd: PROJ });
+  check(!claudeFailure.isError, 'claude error scenario launched', claudeFailure.payload);
+  const claudeFailureId = claudeFailure.payload.task_id;
+  const claudeFailed = await waitDone(claudeFailureId);
+  const claudeError = 'Not logged in · Please run /login';
+  check(claudeFailed.status === 'failed' && claudeFailed.exit_code === 0, 'claude JSON error marks exit-zero task as failed', claudeFailed);
+  check(claudeFailed.error?.includes(claudeError), 'claude failure explains the CLI error', claudeFailed.error);
+  const { payload: claudeFailedResult } = await tool('task_result', { task_id: claudeFailureId });
+  check(claudeFailedResult.result?.trim() === claudeError, 'claude error is preserved in the task result', claudeFailedResult.result);
+  const claudeErrorFile = claudeFailedResult.result_file;
+  check(
+    claudeErrorFile && fs.existsSync(claudeErrorFile) && fs.readFileSync(claudeErrorFile, 'utf8').trim() === claudeError,
+    'claude error is preserved in result.md', claudeErrorFile,
+  );
+  const { payload: claudeErrorLog } = await tool('task_log', { task_id: claudeFailureId, stream: 'stdout' });
+  check(claudeErrorLog.text?.includes('"is_error":true'), 'claude stdout preserves the structured error event', claudeErrorLog.text);
+  check(claudeFailedResult.session_id === 'claude-err-1', 'claude failure preserves its session ID', claudeFailedResult.session_id);
+  check(claudeFailedResult.usage?.input_tokens === 0 && claudeFailedResult.usage?.output_tokens === 0, 'claude failure preserves zero token usage', claudeFailedResult.usage);
+
+  console.log('\n[5] kimi over ACP: prompt -> permission auto-approve -> resume via session/load');
   const kimiTask = await tool('delegate_task', { agent: 'kimi', prompt: 'analyse the repo', cwd: PROJ, model: 'mock-large' });
   check(!kimiTask.isError, 'kimi ACP delegation accepted', kimiTask.payload);
   const kimiId = kimiTask.payload.task_id;
@@ -164,7 +247,7 @@ try {
   check(!kResumedResult.payload.result.includes('HISTORY-REPLAY-MARKER'), 'history replay is not folded into the answer', kResumedResult.payload.result);
   check(kResumedResult.payload.session_id === 'acp_kimi_mock_1', 'same ACP session continued', kResumedResult.payload.session_id);
 
-  console.log('\n[5] opencode + antigravity + dsh over ACP, in parallel');
+  console.log('\n[6] opencode + antigravity + dsh over ACP, in parallel');
   const [openTask, agyTask, dshTask] = await Promise.all([
     tool('delegate_task', { agent: 'opencode', prompt: 'fix the failing test', cwd: PROJ }),
     tool('delegate_task', { agent: 'antigravity', prompt: 'summarise the repo', cwd: PROJ, agent_name: 'reviewer' }),
@@ -195,7 +278,7 @@ try {
   const dshJson = readTaskJson(dshTask.payload.task_id);
   check(JSON.stringify(dshJson.acpArgs) === JSON.stringify(['--profile', 'acp']), 'dsh launches its acp profile', dshJson.acpArgs);
 
-  console.log('\n[6] ACP handshake failure falls back to exec');
+  console.log('\n[7] ACP handshake failure falls back to exec');
   fs.mkdirSync(ACP_FAIL, { recursive: true });
   const fbTask = await tool('delegate_task', { agent: 'kimi', prompt: 'analyse anyway', cwd: ACP_FAIL });
   check(!fbTask.isError, 'fallback delegation accepted', fbTask.payload);
@@ -208,7 +291,7 @@ try {
   const fbJson = readTaskJson(fbTask.payload.task_id);
   check(fbJson.protocol === 'exec' && fbJson.fallbackFrom === 'acp', 'task.json records the fallback', { protocol: fbJson.protocol, fallbackFrom: fbJson.fallbackFrom });
 
-  console.log('\n[7] cancel running tasks (exec + ACP)');
+  console.log('\n[8] cancel running tasks (exec + ACP)');
   const slow = await tool('delegate_task', { agent: 'codex', prompt: 'long job __SLEEP__', cwd: PROJ });
   await sleep(1200);
   const cancel = await tool('cancel_task', { task_id: slow.payload.task_id });
@@ -233,7 +316,7 @@ try {
   }
   check(slowAcpDone?.status === 'canceled', `cancel ended the ACP task (${slowAcpDone?.status})`, slowAcpDone);
 
-  console.log('\n[8] error paths');
+  console.log('\n[9] error paths');
   const badAgent = await tool('delegate_task', { agent: 'nope', prompt: 'x' });
   check(badAgent.isError === true, 'unknown agent rejected', badAgent.text);
   const badCwd = await tool('delegate_task', { agent: 'codex', prompt: 'x', cwd: path.join(ROOT, 'definitely-missing-dir') });
@@ -245,21 +328,21 @@ try {
   const unknownMethod = await rpc('resources/list', {});
   check(unknownMethod.error?.code === -32601, 'unknown method -> -32601', unknownMethod.error);
 
-  console.log('\n[9] listing and logs');
+  console.log('\n[10] listing and logs');
   const statuses = await tool('task_status', {});
-  check(statuses.payload.count >= 8, `task list populated (${statuses.payload.count})`);
+  check(statuses.payload.count === 13, `task list contains all 13 delegated and resumed tasks (${statuses.payload.count})`);
   const log = await tool('task_log', { task_id: codexId, stream: 'stderr', tail_lines: 10 });
   check(log.payload.text.includes('codex progress noise'), 'stderr log readable', log.payload.text);
   const artifacts = fs.readdirSync(path.join(ROOT, 'state/tasks', codexId));
   check(artifacts.includes('result.md') && artifacts.includes('stdout.log') && artifacts.includes('done'), 'task dir has artifacts', artifacts);
 
-  console.log('\n[10] usage_report aggregation over seeded history');
+  console.log('\n[11] usage_report aggregation over seeded history');
   // Seed deterministic history straight into the task store: one 3-day-old
   // codex task (OpenAI prompt/completion usage shape), one 10-day-old kimi
   // task (total-only shape, outside the default 7-day window) and one running
-  // codex task. The mock runs from sections [3]-[7] provide the "today" data:
-  // codex exec turn.completed (10/5 tokens each), ACP usage_update camelCase
-  // (100/20), canceled/killed runs with no usage at all.
+  // codex task, plus one antigravity context-window sample. The mock runs
+  // supply the remaining Codex, Claude and ACP usage, with no usage for the
+  // canceled tasks.
   const dayKey = (offsetDays) => {
     const d = new Date(Date.now() - offsetDays * 86400000);
     const pad = (n) => String(n).padStart(2, '0');
@@ -289,7 +372,7 @@ try {
   const rep = await tool('usage_report', {});
   check(!rep.isError, 'usage_report responds', rep.text);
   check(rep.payload.window?.days === 7 && rep.payload.window?.granularity === 'day', 'default window is 7 days / day buckets', rep.payload.window);
-  check(rep.payload.totals?.tasks >= 12, `totals cover mock + seeded tasks (${rep.payload.totals?.tasks})`);
+  check(rep.payload.totals?.tasks === 16, `totals cover 13 mock and 3 in-window seeded tasks (${rep.payload.totals?.tasks})`);
   const codexRep = rep.payload.agents.find((a) => a.agent === 'codex');
   check(codexRep?.tasks === 5, `codex aggregates all 5 in-window tasks (${codexRep?.tasks})`, codexRep);
   check(codexRep?.usage?.input === 1420 && codexRep?.usage?.total === 2030, 'codex usage sums normalize snake_case turn.completed shapes', codexRep?.usage);
@@ -301,6 +384,10 @@ try {
   check(kimiRep?.tasks_missing_usage === 2, 'tasks without usage are counted, not silently summed', kimiRep);
   const agyRep = rep.payload.agents.find((a) => a.agent === 'antigravity');
   check(agyRep?.usage?.total === 120 + 34006, 'context-window usage (used/size) falls back to total', agyRep?.usage);
+  const claudeRep = rep.payload.agents.find((a) => a.agent === 'claude');
+  check(claudeRep?.tasks === 3 && claudeRep.succeeded === 2 && claudeRep.failed === 1, 'usage_report counts successes and the exit-zero failure for claude', claudeRep);
+  check(claudeRep?.usage?.input === 240 && claudeRep.usage.output === 90 && claudeRep.usage.total === 330, 'claude usage sums both successful turns', claudeRep?.usage);
+  check(claudeRep?.usage_tasks === 3 && claudeRep.tasks_missing_usage === 0, 'zero token usage counts as reported usage', claudeRep);
   check(rep.payload.notes?.some((n) => n.includes('no usage data')), 'missing-usage note present', rep.payload.notes);
 
   const rep2 = await tool('usage_report', { days: 2 });

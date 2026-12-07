@@ -126,6 +126,7 @@ function finish({ code = null, signal = null, error = null, result = null } = {}
       if (parsed.text) text = parsed.text;
       if (parsed.sessionId) sessionId = parsed.sessionId;
       if (parsed.usage) usage = parsed.usage;
+      if (parsed.isError) error ??= parsed.error || 'agent reported an error';
     } catch (parseError) {
       error = error ?? `failed to parse agent output: ${parseError.message}`;
     }

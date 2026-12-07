@@ -28,6 +28,7 @@ const skipNetwork = argv.includes('--offline');
 
 const VENDOR_HOSTS = [
   ['api.openai.com', 443, 'codex'],
+  ['api.anthropic.com', 443, 'claude'],
   ['api.kimi.com', 443, 'kimi'],
   ['opencode.ai', 443, 'opencode'],
   ['generativelanguage.googleapis.com', 443, 'antigravity'],
@@ -336,14 +337,14 @@ async function runSmoke(agentId) {
   const parsed = agent.parse({ stdout, resultFile: resultFileText });
   const seconds = ((Date.now() - started) / 1000).toFixed(1);
 
-  if (code === 0 && parsed.text.trim()) {
+  if (code === 0 && !parsed.isError && parsed.text.trim()) {
     record('ok', 'smoke', `${agent.bin} answered in ${seconds}s`, parsed.text.trim().slice(0, 300));
   } else {
     record(
       'fail',
       'smoke',
       `${agent.bin} did not return an answer (code ${code})`,
-      (parsed.text.trim() || stderr.trim() || stdout.trim()).slice(-600),
+      String(parsed.error || parsed.text.trim() || stderr.trim() || stdout.trim()).slice(-600),
     );
   }
   try { fs.unlinkSync(resultFile); } catch {}

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Mock agent CLI used by the test suites. Behaviour keys off the invoked
-// basename (the tests symlink this file to codex/kimi/opencode/agy/dsh), so
+// basename (the tests symlink this file to codex/kimi/opencode/agy/dsh/claude), so
 // the adapters under test see realistic output shapes without running a real
 // model.
 //
@@ -19,14 +19,16 @@ const name = process.argv[1].split('/').pop();
 const args = process.argv.slice(2);
 
 if (args.includes('--version')) {
-  console.log(`${name} 9.9.9-mock`);
+  console.log(name === 'claude' ? '2.1.337 (Claude Code)' : `${name} 9.9.9-mock`);
   process.exit(0);
 }
 
 // Help text covering every flag the adapters rely on, so doctor's flag check can
 // be exercised end to end. MOCK_HELP_MISSING=--sandbox simulates upstream drift.
 if (args.includes('--help') || args.includes('-h')) {
-  const flags = ['--sandbox', '--json', '-o', '-p', '--output-format', '-S', '-m', '--auto', '--format', '--session', '--continue', '--profile', 'resume', '--conversation', '--dangerously-skip-permissions', '--process-per-session', '--model', '--effort', '--agent', 'Agent Client Protocol'];
+  const flags = name === 'claude'
+    ? ['-p', '--output-format', '--resume', '--continue', '--dangerously-skip-permissions', '--model', '--agent']
+    : ['--sandbox', '--json', '-o', '-p', '--output-format', '-S', '-m', '--auto', '--format', '--session', '--continue', '--profile', 'resume', '--conversation', '--dangerously-skip-permissions', '--process-per-session', '--model', '--effort', '--agent', 'Agent Client Protocol'];
   const missing = (process.env.MOCK_HELP_MISSING ?? '').split(',').filter(Boolean);
   console.log(`Usage: ${name} [options]`);
   for (const flag of flags) {
@@ -39,7 +41,7 @@ if (args.includes('--help') || args.includes('-h')) {
 // ACP server personality
 // ---------------------------------------------------------------------------
 
-const isAcp = args.includes('acp') || (args[0] === '--profile' && args[1] === 'acp');
+const isAcp = name !== 'claude' && (args.includes('acp') || (args[0] === '--profile' && args[1] === 'acp'));
 
 if (isAcp) {
   const sessionId = `acp_${name}_mock_1`;
@@ -219,7 +221,8 @@ function flagValue(flag) {
 // Prompt position differs per CLI's real grammar.
 function resolvePrompt() {
   switch (name) {
-    case 'kimi': return flagValue('-p') ?? '';
+    case 'kimi':
+    case 'claude':
     case 'agy': return flagValue('-p') ?? '';
     case 'opencode': return args[1] ?? '';
     case 'dsh': return args[0] === 'headless' ? args[args.length - 1] : '';
@@ -230,7 +233,7 @@ function resolvePrompt() {
 
 const prompt = resolvePrompt();
 const isResume =
-  args.includes('resume') || args.includes('-S') || args.includes('--session') || args.includes('--continue') || args.includes('--conversation');
+  args.includes('resume') || args.includes('--resume') || args.includes('-S') || args.includes('--session') || args.includes('--continue') || args.includes('--conversation');
 
 function log(line) { process.stderr.write(line + '\n'); }
 
@@ -330,6 +333,41 @@ if (prompt.includes('__PROXY_CHECK__')) {
         permission_mode: 'dangerously-skip-permissions',
       }));
       log('agy progress noise on stderr');
+      break;
+    }
+    case 'claude': {
+      if (prompt.includes('TRIGGER_CLAUDE_JSON_ERROR')) {
+        console.log(JSON.stringify({
+          type: 'result',
+          is_error: true,
+          api_error: 'no_credential',
+          result: 'Not logged in · Please run /login',
+          session_id: 'claude-err-1',
+          usage: { input_tokens: 0, output_tokens: 0 },
+        }));
+        break;
+      }
+
+      const sessionId = flagValue('--resume') ?? 'claude-sess-001';
+      const answer = `MOCK-CLAUDE-${tag} answer for: ${prompt}`;
+      const outputFormatIndex = args.lastIndexOf('--output-format');
+      if (outputFormatIndex >= 0 && args[outputFormatIndex + 1] === 'stream-json') {
+        console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: sessionId }));
+        // Keep interim text distinct so tests can assert the terminal answer is used.
+        console.log(JSON.stringify({
+          type: 'assistant',
+          session_id: sessionId,
+          message: { role: 'assistant', content: [{ type: 'text', text: 'CLAUDE-INTERIM-CHUNK' }] },
+        }));
+      }
+      console.log(JSON.stringify({
+        type: 'result',
+        subtype: 'success',
+        session_id: sessionId,
+        is_error: false,
+        result: answer,
+        usage: { input_tokens: 120, output_tokens: 45 },
+      }));
       break;
     }
     case 'dsh': {
