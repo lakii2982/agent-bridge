@@ -1,10 +1,9 @@
 #!/usr/bin/env node
 // agent-bridge — MCP server (stdio, newline-delimited JSON-RPC).
 //
-// Runs on the user's machine, not inside Claude's Linux sandbox: it is the only
-// component that can actually reach the locally installed agent CLIs. It hands
-// each delegated job to a detached runner process and reports progress from the
-// task store, so delegation is asynchronous and survives restarts.
+// Runs on the user's machine so any connected MCP host can delegate to locally
+// installed agent CLIs. It hands each job to a detached runner and reports
+// progress from the task store, so delegation survives host restarts.
 
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -31,7 +30,7 @@ import { aggregateUsage, quotaHints } from './lib/usage.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER = path.join(HERE, 'runner.mjs');
-const VERSION = '0.6.0';
+const VERSION = '0.7.0';
 const MAX_RESULT_CHARS = 12000;
 
 ensureDirs();
@@ -513,7 +512,7 @@ const TOOLS = [
   {
     name: 'list_agents',
     description:
-      'List the local agent CLIs available for delegation (codex, kimi, opencode, antigravity, dsh) with binary discovery, wire protocol (ACP or exec), resume support, permission flags and guidance. Pass probe:true to also run --version and inspect local credential files.',
+      `List the local agent CLIs available for delegation (${AGENT_IDS.join(', ')}) with binary discovery, wire protocol (ACP or exec), resume support, permission flags and guidance. Pass probe:true to also run --version and inspect local credential files.`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -546,7 +545,7 @@ const TOOLS = [
         title: { type: 'string', description: 'Short label for listings.' },
         agent_name: {
           type: 'string',
-          description: 'Named agent where supported: Antigravity (--agent, ACP and exec); OpenCode exec fallback only.',
+          description: 'Named agent where supported: Claude Code (exec), Antigravity (ACP and exec), and OpenCode (exec fallback).',
         },
         timeout_ms: {
           type: 'number',
@@ -603,7 +602,7 @@ const TOOLS = [
   {
     name: 'resume_task',
     description:
-      'Continue a finished task in the same agent session with a follow-up prompt. Creates a NEW task id linked to the same CLI session. Supported by every bundled agent (codex, kimi, opencode, antigravity, dsh); ACP agents resume over session/load.',
+      `Continue a finished task in the same agent session with a follow-up prompt. Creates a NEW task id linked to the same CLI session. Supported by every bundled agent (${AGENT_IDS.join(', ')}). ACP agents resume over session/load.`,
     inputSchema: {
       type: 'object',
       properties: {

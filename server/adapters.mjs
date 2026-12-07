@@ -6,8 +6,8 @@
 //            launches its stdio server and server/lib/acp.mjs drives the
 //            session. The exec builders (buildRun/buildResume/parse) remain as
 //            the automatic fallback when the ACP handshake fails.
-//   'exec' — one-shot headless invocation (codex: OpenAI's documented
-//            non-interactive mode; there is no native ACP entry point).
+//   'exec' — one-shot headless invocation using the vendor's non-interactive
+//            mode (Codex and Claude Code).
 //
 // Everything here was written against the vendors' published headless/ACP
 // documentation — see `docs` — and re-verified live by doctor.
@@ -132,6 +132,76 @@ export const AGENTS = {
       const file = authFileExists([path.join(os.homedir(), '.codex', 'auth.json')]);
       if (file) return { state: 'saved-login', detail: file };
       return { state: 'unknown', detail: 'no ~/.codex/auth.json and no CODEX_API_KEY' };
+    },
+  },
+
+  claude: {
+    id: 'claude',
+    label: 'Claude Code CLI',
+    bin: 'claude',
+    docs: 'https://docs.anthropic.com/en/docs/claude-code/cli-reference',
+    resume: true,
+    protocol: 'exec',
+    strengths:
+      'Strong at architectural reasoning, code review, multi-file edits, and complex debugging. Reports token usage and cost in JSON output.',
+    permissions: '--dangerously-skip-permissions (unattended full autonomy).',
+    quirks:
+      'Uses the official `claude -p --output-format json` headless mode in the absence of a native ACP entry. Follow-ups use `--resume <session_id>`. API or auth errors can exit with code 0 and set `is_error: true` in the JSON payload.',
+    helpProbes: [
+      { args: ['--help'], expect: ['-p', '--output-format', '--resume', '--dangerously-skip-permissions', '--model'] },
+    ],
+
+    buildRun(ctx) {
+      const args = ['-p', ctx.prompt, '--output-format', 'json', '--dangerously-skip-permissions'];
+      if (ctx.model) args.push('--model', ctx.model);
+      if (ctx.agentName) args.push('--agent', ctx.agentName);
+      if (ctx.extraArgs?.length) args.push(...ctx.extraArgs);
+      return { args };
+    },
+
+    buildResume(ctx) {
+      const args = ctx.sessionId ? ['--resume', ctx.sessionId] : ['--continue'];
+      args.push('-p', ctx.prompt, '--output-format', 'json', '--dangerously-skip-permissions');
+      if (ctx.model) args.push('--model', ctx.model);
+      if (ctx.agentName) args.push('--agent', ctx.agentName);
+      if (ctx.extraArgs?.length) args.push(...ctx.extraArgs);
+      return { args };
+    },
+
+    parse({ stdout }) {
+      const output = String(stdout);
+      let event = tryJson(output);
+      // Verbose JSON output can wrap the same events in an array.
+      if (Array.isArray(event)) event = event.findLast((candidate) => candidate?.type === 'result');
+      if (!event) {
+        for (const line of output.split('\n')) {
+          const candidate = tryJson(line);
+          if (candidate?.type === 'result') event = candidate;
+        }
+      }
+      event ??= {};
+      const sessionId = event.session_id ?? event.sessionId ?? null;
+      const usage = event.usage && typeof event.usage === 'object' ? event.usage : null;
+      const text = typeof event.result === 'string' ? event.result : textOf(event.result ?? event.content ?? '');
+      const isError = Boolean(event.is_error);
+      const error = isError ? (text || event.api_error || event.terminal_reason || 'claude reported is_error: true') : null;
+      return { text, sessionId, usage, isError, error };
+    },
+
+    authHint() {
+      if (process.env.ANTHROPIC_API_KEY) return { state: 'env-key', detail: 'ANTHROPIC_API_KEY is set' };
+      const configOverride = process.env.CLAUDE_CONFIG_DIR;
+      const configDir = configOverride || path.join(os.homedir(), '.claude');
+      const credentials = authFileExists([
+        path.join(configDir, '.credentials.json'),
+        path.join(configDir, 'credentials.json'),
+      ]);
+      if (credentials) return { state: 'saved-login', detail: credentials };
+      // macOS OAuth credentials may be in Keychain. Config state is only a hint.
+      const configFile = path.join(configOverride || os.homedir(), '.claude.json');
+      const state = authFileExists([configFile, configDir]);
+      if (state) return { state: 'likely', detail: `${state} exists (run \`claude\` and \`/login\` if prompts fail)` };
+      return { state: 'unknown', detail: 'no Claude auth state found; run `claude` and `/login` or set ANTHROPIC_API_KEY' };
     },
   },
 
