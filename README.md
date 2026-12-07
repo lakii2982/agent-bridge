@@ -1,14 +1,14 @@
 # agent-bridge
 
-把本机已装的 agent CLI 变成 Claude 可以异步委托的**外部子代理**。
+把本机已装的 agent CLI 变成**任意宿主**都能异步委托的**外部子代理**。
 
-Claude 自己的 shell 跑在隔离沙箱里，够不到你 Mac 上的二进制。这个插件自带一个跑在**宿主机**上的 MCP server，由它去 spawn 真正的 CLI，所以委托真的落在你的文件系统上，用的是别家模型。
+宿主自己的 shell 往往跑在隔离沙箱里，够不到你 Mac 上的二进制。这个插件自带一个跑在**宿主机**上的 MCP server，由它去 spawn 真正的 CLI，所以委托真的落在你的文件系统上，用的是别家模型。
 
-支持五个工具：`codex`、`kimi`（Kimi Code CLI）、`opencode`、`antigravity`（Google Antigravity CLI，`agy`）、`dsh`（DeepSeek Harness）。
+支持六个目标 CLI：`codex`、`claude`（Claude Code CLI）、`kimi`（Kimi Code CLI）、`opencode`、`antigravity`（Google Antigravity CLI，`agy`）、`dsh`（DeepSeek Harness）。
 
-其中四家原生说 **ACP**（Agent Client Protocol）：bridge 作为 ACP client 驱动完整会话（`session/new` → `session/prompt`，进度走 `session/update`，续聊走 `session/load`/`session/resume`），权限请求由 bridge 自动批准。codex 没有原生 ACP，维持官方 `codex exec --json` headless 协议。ACP 握手失败时自动降级到该家的 exec 一次性模式。多入口协作与额度调度的设计见 [docs/orchestration.md](docs/orchestration.md)。
+其中四家原生说 **ACP**（Agent Client Protocol）：bridge 作为 ACP client 驱动完整会话（`session/new` → `session/prompt`，进度走 `session/update`，续聊走 `session/load`/`session/resume`），权限请求由 bridge 自动批准。codex 没有原生 ACP，维持官方 `codex exec --json` headless 协议；claude 走 `claude -p --output-format json`。ACP 握手失败时自动降级到该家的 exec 一次性模式。多入口协作与额度调度的设计见 [docs/orchestration.md](docs/orchestration.md)。
 
-插件同时适配两个宿主：**Claude**（Claude Code / 桌面版）和 **Codex CLI**——同一份代码、同一个 MCP server，装到哪边，哪边就能用上全部八个工具去委托另外三家（包括委托 codex 自己）。
+插件同时适配**四个原生宿主**：**Claude Code / Claude Desktop**、**Codex CLI / Codex Desktop**、**Antigravity CLI / Antigravity Desktop**、**DeepSeek Harness (DSH) CLI / Desktop**。同一份代码、同一个 MCP server——装到哪边，哪边就能用全部八个工具委托其余五家 CLI（也可以委托宿主自己那一家的另一个进程）。任一宿主都能作为唯一入口完成拆解、路由、终审与集成。
 
 ## 一条命令装好
 
@@ -16,23 +16,31 @@ Claude 自己的 shell 跑在隔离沙箱里，够不到你 Mac 上的二进制�
 ./install.sh
 ```
 
-一次安装做两件事（装了 Codex CLI 的话再加两件），重复执行是幂等的：
+一次安装给四个宿主各装一份（没装的宿主自动跳过，缺 `claude` CLI 也不再中断），重复执行是幂等的：
 
 | 做什么 | 落在哪 | 说明 |
 |---|---|---|
-| 注册本地插件市场 | `claude plugin marketplace add <本目录>` | 市场名 `agent-bridge-local`，已存在就跳过 |
-| 安装插件 | `claude plugin install agent-bridge@agent-bridge-local`（用户级） | 插件直接**从本目录读取**，改完代码新会话即生效，不用重跑安装；MCP server 和技能都由插件自带（`.mcp.json`、`skills/`），不再需要手工注册或复制 |
-| 注册 codex 市场 | `codex plugin marketplace add <本目录>` | 读 `.agents/plugins/marketplace.json`；没装 codex CLI 就跳过 |
-| 安装 codex 插件 | `codex plugin add agent-bridge@agent-bridge-local` | codex 会把插件**复制**进 `~/.codex/plugins/cache/…`（与 Claude 的就地读取不同），所以这一步每次重跑都会先卸再装，刷新缓存副本；清单在 `.codex-plugin/plugin.json`，MCP 声明在 `.mcp.codex.json`（codex 的 Agent Plugins 校验只接受 `./` 相对命令，且无人值守需要 `default_tools_approval_mode: "approve"`） |
+| 注册 Claude 本地市场 | `claude plugin marketplace add <本目录>` | 市场名 `agent-bridge-local`，已存在就跳过；没装 `claude` CLI 只提示跳过，不影响另外三个宿主 |
+| 安装 Claude 插件 | `claude plugin install agent-bridge@agent-bridge-local`（用户级） | 插件直接**从本目录读取**，改完代码新会话即生效；MCP server 和技能由插件自带（`.mcp.json`、`skills/`），不再需要手工注册或复制 |
+| 注册 Codex 市场 | `codex plugin marketplace add <本目录>` | 读 `.agents/plugins/marketplace.json`；没装 codex CLI 就跳过 |
+| 安装 Codex 插件 | `codex plugin add agent-bridge@agent-bridge-local` | codex 会把插件**复制**进 `~/.codex/plugins/cache/…`（与 Claude 的就地读取不同），所以这一步每次重跑都会先卸再装，刷新缓存副本；清单在 `.codex-plugin/plugin.json`，MCP 声明在 `.mcp.codex.json`（codex 的 Agent Plugins 校验只接受 `./` 相对命令，且无人值守需要 `default_tools_approval_mode: "approve"`） |
+| 安装 Antigravity 插件 | `$AGY_CONFIG_DIR/plugins/agent-bridge/`（默认 `~/.gemini/config`） | 软链 `plugin.json`、`skills/`、`assets/`、`README.md`；用 node 生成 `mcp_config.json`，MCP 命令是 `/bin/sh` + **绝对路径**的 `bin/launch.sh`；不碰用户的 `config.json`；找到 `agy` 时再尽力执行 `agy plugin enable agent-bridge` |
+| 链接 DSH bundle | `$DSH_HOME/profiles/{desktop,web}/node_modules/agent-bridge` | 对已存在且有 `package.json` 的 profile，写入 `dependencies["agent-bridge"] = "link:<本目录>"`，并把 `agent-bridge` 追加进 `dsh.profile.bundles`（保留原有 bundle，2 空格缩进 + 末尾换行，临时文件 + rename 原子落盘） |
+| 链接 DSH 技能 | `$DSH_HOME/skills/agent-bridge` -> `<本目录>/skills/agent-bridge` | DSH 的文件系统技能加载器据此发现 `agent-bridge` 技能；`$DSH_HOME/skills` 不存在会创建 |
 
-旧版安装器留下的三样东西（用户级 MCP 注册、`~/.claude/plugins/agent-bridge/` 文件副本、`~/.claude/skills/agent-bridge/` 技能副本），以及更早手工接 codex 的两样（`~/.codex/config.toml` 里的 `[mcp_servers.agent-bridge]`、`~/.codex/agent-bridge/` 文件副本——同名会盖掉插件自带的 server）都会被自动清掉。想保留就加 `--keep-legacy`。
+Antigravity 的 MCP 声明由 node 做 JSON 编码，路径里有空格、引号或中文都不会坏；绝对路径保证 Antigravity Language Server 无论从哪个 CWD 启动都能拉起 bridge。DSH 则**不**调用 `dsh plugin --profile desktop add`——desktop profile 由 Electron 应用独占管理，CLI 变更会被拒绝（`profile "desktop" is managed exclusively by the Electron application`）。这里采用本地 bundle（如 `dsh-sidebar-quota-widget`）的标准做法：软链进 `node_modules` + 更新 `package.json`。
+
+旧版安装器留下的三样东西（用户级 MCP 注册、`~/.claude/plugins/agent-bridge/` 文件副本、`~/.claude/skills/agent-bridge/` 技能副本），更早手工接 codex 的两样（`~/.codex/config.toml` 里的 `[mcp_servers.agent-bridge]`、`~/.codex/agent-bridge/` 文件副本——同名会盖掉插件自带的 server），以及 Antigravity 里作为散装技能存在的 `$AGY_CONFIG_DIR/skills/agent-bridge`（插件已自带），都会被自动清掉。想保留就加 `--keep-legacy`。
 
 装完**自动跑一次全面自检**。不碰任务历史（`~/.agent-bridge`）。**已经在运行的会话继续用它启动时的那个 bridge 进程，
-新开一个会话才用上新版本；桌面版要重启才能在插件/MCP 界面里看到它。codex 侧改了插件代码后要重跑 `./install.sh` 刷新缓存副本。**
+新开一个会话才用上新版本；桌面版要重启才能在插件/MCP 界面里看到它。Codex 侧改了插件代码后要重跑 `./install.sh` 刷新缓存副本；Claude / Antigravity / DSH 直接读本目录，不用重装。**
 
 ```bash
+./install.sh --no-claude     # 跳过 Claude 插件
+./install.sh --no-codex      # 跳过 Codex 插件
+./install.sh --no-agy        # 跳过 Antigravity 插件（别名 --no-antigravity）
+./install.sh --no-dsh        # 跳过 DSH bundle 和技能链接
 ./install.sh --no-doctor     # 跳过自检
-./install.sh --no-codex      # 跳过 codex 插件集成
 ./install.sh --keep-legacy   # 保留旧安装器留下的文件副本和注册
 ```
 
@@ -41,26 +49,31 @@ Claude 自己的 shell 跑在隔离沙箱里，够不到你 Mac 上的二进制�
 ## 架构
 
 ```
-Claude ⇄ MCP(stdio) ⇄ bridge.mjs ──spawn(detached)──► runner.mjs ──ACP(stdio JSON-RPC)──► kimi / opencode / agy / dsh
-                                                          │         └────exec 一次性────► codex（及 ACP 降级）
-                                                          └─► ~/.agent-bridge/tasks/<id>/
-                                                                task.json  stdout.log  stderr.log  result.md
+Claude / Codex / Antigravity / DSH（任一宿主）
+  │ MCP(stdio)
+  ▼
+bridge.mjs ──spawn(detached)──► runner.mjs ──ACP(stdio JSON-RPC)──► kimi / opencode / agy / dsh
+                                      │         └────exec 一次性────► codex / claude（及 ACP 降级）
+                                      └─► ~/.agent-bridge/tasks/<id>/
+                                            task.json  stdout.log  stderr.log  result.md
 ```
 
+- **多宿主单入口**：四个宿主加载的是同一份 MCP server；任一宿主都能拆解、派活、取结果。宿主身份不影响目标 CLI 的选择。
 - **异步**：`delegate_task` 立刻返回 task_id，任务在独立进程组里跑，可多个并行。
 - **跨重启**：状态落盘，app 重开后照样取结果；runner 被强杀时状态自愈成 `interrupted`。
 - **可取消**：`cancel_task` 先走协议内 `session/cancel`，再向进程组发 SIGTERM 兜底，连带 agent 自己起的子进程一起收掉。
-- **可续聊**：`resume_task` 走 ACP `session/load`（或 `session/resume`）；ACP 会话 id 在 `session/new` 响应时即落盘，中途被杀也能续。
+- **可续聊**：ACP 任务走 `session/load`（或 `session/resume`）；`codex` 走 `codex exec resume`，`claude` 走 `--resume`。ACP 会话 id 在 `session/new` 响应时即落盘，中途被杀也能续。
 - **可观测**：ACP 的 `session/update`（工具调用、计划、权限决定、usage）以结构化 JSON 行写进 stdout.log，`task_log` 实时可看；`stop_reason`/`usage`/`duration_ms` 落 task.json，`usage_report` 按 agent × 天/周聚合历史。
 - 零依赖：只用 Node 标准库，不需要 `npm install`。
 
 ## 前置要求
 
-Node.js 18+。五个 CLI 按需装，缺哪个自检会直接说。
+Node.js 18+。六个 CLI 按需装，缺哪个自检会直接说。
 
 | Agent | 二进制 | 登录 |
 |---|---|---|
 | codex | `codex` | `codex login`，或 `CODEX_API_KEY` |
+| claude | `claude` | 先手动跑一次 `claude` 完成登录（或设 `ANTHROPIC_API_KEY`） |
 | kimi | `kimi` | `kimi login`（设备码） |
 | opencode | `opencode` | `opencode auth login` |
 | antigravity | `agy` | 先手动跑一次 `agy` 交互式登录（凭据进系统钥匙串，本插件不读） |
@@ -69,10 +82,10 @@ Node.js 18+。五个 CLI 按需装，缺哪个自检会直接说。
 ## 接好线先自检
 
 ```bash
-node ~/.claude/plugins/agent-bridge/server/doctor.mjs
+node <插件目录>/server/doctor.mjs
 ```
 
-它会做五件事，任何一项不通都会指名道姓告诉你怎么修：
+它会做六件事，任何一项不通都会指名道姓告诉你怎么修：
 
 1. **运行时与 PATH** — node 版本、登录 shell 解析出的 PATH 条目数（桌面 app 的 PATH 往往很短）。
 2. **代理** — 代理从哪来（系统/环境变量/显式/端口嗅探）、端口是否真的能连、loopback 是否已排除、各厂商 API 直连通不通。
@@ -85,7 +98,7 @@ node ~/.claude/plugins/agent-bridge/server/doctor.mjs
 
 ## 代理是怎么解决的
 
-这是这套东西最容易翻车的地方，所以单独说。四个 CLI 都是 Node/Rust/Go 程序，**不读 macOS 系统代理设置**，而 QuickQ 这类「系统代理 + 无 TUN」的模式对它们完全隐形。`server/lib/proxy.mjs` 分五层解决：
+这是这套东西最容易翻车的地方，所以单独说。这些 CLI 大多是 Node/Rust/Go 程序，**不读 macOS 系统代理设置**，而 QuickQ 这类「系统代理 + 无 TUN」的模式对它们完全隐形。`server/lib/proxy.mjs` 分五层解决：
 
 1. **显式覆盖**：`AGENT_BRIDGE_PROXY=http://127.0.0.1:1087`；设成 `none` 可彻底关闭。
 2. **launchd**：读 `launchctl getenv`。QuickQ 每次启动都会换端口并写进 launchd，长驻的 app 却只在启动时拷一份 env，这一层拿的是**当前**的值。
@@ -136,6 +149,7 @@ node ~/.claude/plugins/agent-bridge/server/doctor.mjs
 | Agent | 主路径（ACP） | 降级路径（exec，握手失败时自动启用） |
 |---|---|---|
 | codex | —（无原生 ACP） | `codex exec [--skip-git-repo-check] --json --sandbox danger-full-access -o result.md [-m M] "<prompt>"`；续聊 `codex exec resume <thread_id> ...` |
+| claude | —（无原生 ACP） | `claude -p "<prompt>" --output-format json --dangerously-skip-permissions [--model M]`；续聊加 `--resume <session_id>` |
 | kimi | `kimi acp` → session/new →（set_mode yolo、set_config_option model）→ session/prompt | `kimi -p "<prompt>" --output-format stream-json [-m M]`；续聊加 `-S <session_id>` |
 | opencode | `opencode acp` → 同上（私有 server 进程，非共享后台服务） | `opencode run "<prompt>" --auto --format json [-m provider/model] [--agent NAME]`；续聊 `--session <ses_id>` |
 | antigravity | `agy acp --dangerously-skip-permissions --process-per-session [--agent NAME]` → 同上 | `agy -p "<prompt>" --output-format json --dangerously-skip-permissions [--model M]`；续聊 `--conversation <id>` |
@@ -146,9 +160,14 @@ ACP 路径上模型与档位不走进程参数，而是会话协商：`session/s
 value/name 模糊匹配（比如 dsh 传 `deepseek-v4-pro` 会命中
 `["deepseek-official","deepseek-v4-pro"]`），匹配不到就原样下发。
 
+claude 没有 ACP 入口，exec 结果是一个 JSON 对象：adapter 解析 `result`、`is_error` 与
+`usage`——`is_error: true` 直接判失败，不会把错误文本当答案；续聊用
+`--resume <session_id>` 沿用同一个 Claude Code 会话，token 用量也随结果落盘。
+
 几处刻意的细节：codex 的 `--full-auto` 上游已废弃，改用 `--sandbox`；codex 在非 git 目录
 会拒绝运行，自动补 `--skip-git-repo-check`；`codex exec resume` 不接受 `--sandbox`，续聊走
-CLI 自己的沙箱配置；agy 的 `--mode auto` 选的是 agent 执行模式而非审批开关，无人值守要靠
+CLI 自己的沙箱配置；claude 在 `-p` 模式下必须带 `--dangerously-skip-permissions` 才无人值守；
+agy 的 `--mode auto` 选的是 agent 执行模式而非审批开关，无人值守要靠
 `--dangerously-skip-permissions` + bridge 自动批准 `session/request_permission`。
 
 ## 环境变量
@@ -167,30 +186,35 @@ CLI 自己的沙箱配置；agy 的 `--mode auto` 选的是 agent 执行模式�
 不需要真跑模型、不烧 token，用 mock CLI 覆盖协议、状态机与代理：
 
 ```bash
-./test/run.sh              # 四套全跑（149 项断言）
-./test/run.sh manifests    # 双宿主清单一致性：名字 / 版本 / MCP 声明（18）
-./test/run.sh e2e          # 协议 / ACP / 解析 / 续聊 / 降级 / 取消 / usage_report / 错误路径（88）
-./test/run.sh resilience   # 失败 / 超时 / 孤儿任务 / 跨重启恢复（10）
-./test/run.sh proxy        # 代理解析 / 选择顺序 / 存活校验 / 真实走代理的请求（33）
+./test/run.sh              # 四套全跑
+./test/run.sh manifests    # 多宿主清单一致性：名字 / 版本 / MCP 声明
+./test/run.sh e2e          # 协议 / ACP / 解析 / 续聊 / 降级 / 取消 / usage_report / 错误路径
+./test/run.sh resilience   # 失败 / 超时 / 孤儿任务 / 跨重启恢复
+./test/run.sh proxy        # 代理解析 / 选择顺序 / 存活校验 / 真实走代理的请求
 ```
 
 代理那套会在本机起一个**真实 HTTP 代理 + 目标服务器**，然后走完整链路（bridge → runner →
 CLI 子进程）发一次请求，确认子进程拿到的 `HTTPS_PROXY` 真的可用、`NO_PROXY` 真的带上了。
 
 整套测试是隔离的：mock 目录排在 PATH 最前，脚本还把 `SHELL` 指向空路径，所以本机装了真实的
-`codex` / `kimi` / `opencode` / `agy` 也不会被调用。
+`codex` / `claude` / `kimi` / `opencode` / `agy` / `dsh` 也不会被调用。
 
 ## 项目维护
 
-源码只在本目录维护，用本地 git 管理，**不推远端**。插件注册后直接从本目录读取，改完代码新开会话即生效；
-`./install.sh` 只负责登记/修复注册（以及清理旧安装器的遗留），不再是复制文件。
+源码只在本目录维护，用本地 git 管理，**不推远端**。Claude、Antigravity、DSH 注册后直接从本目录读取，改完代码新开会话即生效；Codex 会把插件复制进缓存，改完要重跑 `./install.sh` 刷新。`./install.sh` 负责登记/修复注册、生成 Antigravity/DSH 的宿主清单与软链（以及清理旧安装器的遗留），不再是复制文件。
 
 ```
 .
 ├── .claude-plugin/plugin.json    Claude 插件清单（版本号在这里）
 ├── .claude-plugin/marketplace.json  Claude 本地市场清单（install.sh 注册的就是它）
-├── .codex-plugin/plugin.json     Codex 插件清单（skills / mcpServers 指针）
+├── .codex-plugin/plugin.json     Codex 插件清单（skills / mcpServers 指针 + Desktop interface 元数据）
 ├── .agents/plugins/marketplace.json  Codex 市场清单（codex plugin marketplace add 读它）
+├── plugin.json                   Antigravity 原生插件清单（版本号在这里）
+├── mcp_config.json               Antigravity MCP 声明模板（绝对 bin/launch.sh）
+├── package.json                  DSH 原生 bundle 清单（dependencies + dsh.profile.bundles）
+├── cordis.patch.yml              DSH profile 补丁（挂载 @deepseek-ai/dsh-mcp-client）
+├── locale/{en,zh}.json           DSH 中英文界面文案
+├── assets/logo.svg               四宿主共用的方形图标
 ├── .mcp.json                     Claude 插件模式下 MCP server 的定义（${CLAUDE_PLUGIN_ROOT}）
 ├── .mcp.codex.json               Codex 侧 MCP 声明（./bin/launch.sh + cwd "."，工具预批准）
 ├── .claude/settings.json         只禁用一件事（见下文「在本目录开发时」）
@@ -201,10 +225,10 @@ CLI 子进程）发一次请求，确认子进程拿到的 `HTTPS_PROXY` 真的�
 │   ├── adapters.mjs              各 CLI 的协议（acp/exec）、启动参数、exec 解析、登录探测
 │   ├── doctor.mjs                自检（含每家 ACP 握手）
 │   └── lib/                      acp（ACP client）· paths（PATH 解析）· proxy（代理解析）· store（任务落盘）· usage（历史聚合/用量归一化）
-├── skills/agent-bridge/SKILL.md  给宿主模型看的使用说明（两个宿主共用）
+├── skills/agent-bridge/SKILL.md  给宿主模型看的使用说明（四个宿主共用）
 ├── docs/                         orchestration.md（协作架构与额度策略）· protocol-analysis.md（ACP 调研）
 ├── test/                         mock CLI（含 mock ACP server）测试 + 清单一致性测试
-└── install.sh                    安装（Claude + Codex 两个宿主）
+└── install.sh                    安装（Claude / Codex / Antigravity / DSH 四个宿主）
 ```
 
 一轮改动的固定顺序：
@@ -212,9 +236,9 @@ CLI 子进程）发一次请求，确认子进程拿到的 `HTTPS_PROXY` 真的�
 1. 改代码。
 2. `./test/run.sh` 全绿。
 3. `git commit`。
-4. 新开会话验证（Claude 插件直接从本目录读取，不用重装；codex 侧要重跑 `./install.sh` 刷新缓存副本；`./install.sh` 在 Claude 侧只在注册损坏或清理遗留时才需要重跑）。
+4. 新开会话验证（Claude、Antigravity、DSH 插件直接从本目录读取，不用重装；Codex 侧要重跑 `./install.sh` 刷新缓存副本；`./install.sh` 对直接读取的三家只在注册损坏或清理遗留时才需要重跑）。
 
-发版时版本号四处一起改（`.claude-plugin/plugin.json`、`.claude-plugin/marketplace.json`、`.codex-plugin/plugin.json`、`server/bridge.mjs` 的 `VERSION`），`test/run.sh manifests` 会核对它们一致。在
+发版时版本号六处一起改（`.claude-plugin/plugin.json`、`.claude-plugin/marketplace.json`、`.codex-plugin/plugin.json`、`plugin.json`、`package.json`、`server/bridge.mjs` 的 `VERSION`），`test/run.sh manifests` 会核对它们一致。在
 `CHANGELOG.md` 记一笔，打 `vX.Y.Z` 标签。`./install.sh` 的输出会写明装的是哪个版本、哪个提交、
 带不带未提交的改动。
 

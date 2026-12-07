@@ -1,18 +1,23 @@
 # 更新日志
 
-记录每个版本的改动，新的在最上面。版本号写在 `.claude-plugin/plugin.json`、`.claude-plugin/marketplace.json`、`.codex-plugin/plugin.json` 和 `server/bridge.mjs` 的 `VERSION`，发版时一起改（`test/run.sh manifests` 会核对）并打 `vX.Y.Z` 标签。
+记录每个版本的改动，新的在最上面。版本号写在 `.claude-plugin/plugin.json`、`.claude-plugin/marketplace.json`、`.codex-plugin/plugin.json`、`plugin.json`、`package.json` 和 `server/bridge.mjs` 的 `VERSION`，发版时一起改（`test/run.sh manifests` 会核对）并打 `vX.Y.Z` 标签。
 
-## [未发布]
+## [0.7.0] - 2026-12-07
 
 ### 新增
 
+- **四宿主原生桌面/CLI 插件**：同一份代码现在可以作为原生插件装进 **Antigravity**（CLI / Desktop）、**Codex**（CLI / Desktop）、**Claude Code / Claude Desktop**、**DeepSeek Harness (DSH)**（CLI / Desktop）。四个宿主加载同一个 MCP server、同一套技能，任一宿主都能作为唯一入口调度其余 CLI。
+- **第六家 target adapter：`claude`（Claude Code CLI）**：走 `claude -p "<prompt>" --output-format json --dangerously-skip-permissions [--model M]`，解析 JSON 结果中的 `result`、`is_error` 与 `usage`——`is_error` 为真直接判失败，不把错误文本当答案；token 用量随任务落盘；续聊通过 `--resume <session_id>` 沿用同一 Claude Code 会话。它和 `codex` 一样没有原生 ACP，因此走 exec 主路径，并保留了统一的超时/取消/状态机语义。
+- **共享图标与各宿主原生清单**：新增 `assets/logo.svg` 作为四宿主共用的方形图标；Codex Desktop 在 `.codex-plugin/plugin.json` 里补充 `interface` 元数据（displayName、logo、defaultPrompt 等）；Antigravity 新增根目录 `plugin.json` 与 `mcp_config.json`；DSH 新增原生 bundle 清单 `package.json`、profile 补丁 `cordis.patch.yml` 和界面文案 `locale/{en,zh}.json`（挂载 `@deepseek-ai/dsh-mcp-client`）。
+- **四宿主 `install.sh`**：POSIX `/bin/sh`，幂等；支持 `--no-claude`、`--no-codex`、`--no-agy`（别名 `--no-antigravity`）、`--no-dsh`、`--no-doctor`、`--keep-legacy`。Claude 缺 CLI 只打印友好跳过提示、不再中断；Antigravity 装到 `$AGY_CONFIG_DIR/plugins/agent-bridge`（软链 `plugin.json` / `skills` / `assets` / `README.md`，用 node 安全生成绝对路径的 `mcp_config.json`，不碰用户 `config.json`）；DSH 在每个存在的 desktop/web profile 里软链 `node_modules/agent-bridge` 并原子更新 `dependencies` 与 `dsh.profile.bundles`（不调用会拒绝 desktop profile 的 `dsh plugin add`），同时把技能链进 `$DSH_HOME/skills/agent-bridge`。
+- **`SKILL.md` 与文档改为宿主无关**：`skills/agent-bridge/SKILL.md` 不再假设 Claude 是宿主，明确 Antigravity / Codex / Claude Code / DSH 加载时行为一致、任一宿主都能编排其余五家；README、`docs/orchestration.md` 同步改为四宿主入口、六家 worker CLI，并补上 claude 的能力定位、命令与续聊方式。
 - **`usage_report` 工具**：按 agent × 天/周聚合任务历史——任务数、成功/失败（`by_status` 全量分布、`failure_rate` 按 failed+timeout+interrupted 除以已终态任务）、时长（合计与均值）、token 用量。各家 usage 字段宽松归一化成 `input`/`output`/`total`（snake_case/camelCase/OpenAI prompt-completion/仅 total 都认；缺 total 时按 input+output 补；实在只有 ACP 上下文窗口占用量 `used`/`size` 时以 `used` 兜底为 total——实测 kimi 只发这种，口径是上下文占用而非计费，仅作量级参考）。task.json 里仍存各家原始形状，归一化只发生在报表侧。默认最近 7 天，`days`（1–730）/`granularity`（day|week，ISO 周）/`agent` 可调；没有 usage 数据的任务单独计数并出注记，不静默当零。
 - **`list_agents` 配额提示**：每个 agent 条目新增 7 天 `quota_hint`（任务数、失败率、用量合计，外加一句话——`34 tasks in 7d, 21% failed, 56k tokens`，失败率 ≥34% 或用量 ≥2M tokens 时附「换条通道/分摊负载」建议），批量派活前一眼可比。
 
 ### 修复
 
 - **`durationMs` 一直为 null**：runner 在写入 `startedAt` 之前就读了 task 对象，收尾时算不出时长。现在 runner 启动即记录时钟起点，`durationMs` 如实落盘（此前 79 个历史任务全是 null）。
-- **exec 路径不落 usage**：`codex exec` 的 `turn.completed` 事件里有 token 用量但从未进 task.json。codex 与 agy 的 exec 解析现在把 usage 带回来，随任务收尾落盘（ACP 路径此前已落）。
+- **exec 路径不落 usage**：`codex exec` 的 `turn.completed` 事件里有 token 用量但从未进 task.json。codex、agy 与 claude 的 exec 解析现在把 usage 带回来，随任务收尾落盘（ACP 路径此前已落）。
 - **ACP 迟到的 usage_update 会丢**：有的 vendor（实测 kimi）在 `session/prompt` 响应之后才发 usage 通知，`prompt()` 的早期快照拿不到。runner 收尾改为优先取 ACP client 的最新值（close 的宽限窗口足以让迟到通知进来）。
 
 ### 测试

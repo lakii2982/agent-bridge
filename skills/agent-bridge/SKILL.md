@@ -1,25 +1,32 @@
 ---
 name: agent-bridge
-description: Delegate independent work to the user's locally installed agent CLIs (Codex, Kimi Code, OpenCode, Antigravity, DeepSeek Harness) as asynchronous external subagents. Use when a task is self-contained, long-running, or better handled by another vendor's model or toolchain — or when several independent jobs could run in parallel.
+description: Delegate independent work to the user's locally installed agent CLIs (Codex, Claude Code, Kimi Code, OpenCode, Antigravity, DeepSeek Harness) as asynchronous external subagents. Use when a task is self-contained, long-running, or better handled by another vendor's model or toolchain — or when several independent jobs could run in parallel.
 ---
 
 # Delegating work to local agent CLIs
 
 `agent-bridge` exposes the user's own installed CLIs as asynchronous subagents:
-`codex`, `kimi`, `opencode`, `antigravity` (`agy`), `dsh` (DeepSeek Harness).
-Each job runs detached on the user's machine, in full-autonomy mode, with its
-own task id.
+`codex`, `claude` (Claude Code CLI), `kimi`, `opencode`, `antigravity` (`agy`),
+`dsh` (DeepSeek Harness). Each job runs detached on the user's machine, in
+full-autonomy mode, with its own task id.
 
-Four of the five speak **ACP** (Agent Client Protocol) natively — the bridge
+This skill is **host-agnostic**: it behaves identically whether it was loaded by
+Antigravity, Codex, Claude Code, or DSH. The host supplies the MCP connection
+and the user's intent; the worker CLIs are separate processes. Any host can
+orchestrate any of the six — including launching another process of its own
+vendor when that is genuinely the best tool.
+
+Four of the six speak **ACP** (Agent Client Protocol) natively — the bridge
 drives a real session (`session/new` → `session/prompt`, progress via
 `session/update`, resume via `session/load`/`session/resume`). `codex` stays on
-its official `codex exec --json` headless protocol. If an ACP handshake fails,
-the task automatically falls back to that CLI's exec mode.
+its official `codex exec --json` headless protocol, and `claude` uses
+`claude -p --output-format json`. If an ACP handshake fails, the task
+automatically falls back to that CLI's exec mode.
 
-Two things make this different from the built-in `Agent` tool:
+Two things make this different from a host's built-in subagent feature:
 
 - The subagent runs **outside** this session's sandbox, on the real filesystem,
-  under a different vendor's model and **that vendor's subscription quota**. It
+  under a different vendor's model and **that vendor's subscription/quota**. It
   never sees this conversation.
 - A delegated job **outlives** this turn and survives an app restart. You get a
   task id back immediately and poll for the answer.
@@ -39,21 +46,23 @@ session cannot touch, a second opinion from a different vendor's model, batch
 analysis of a big tree, or several independent jobs at once.
 
 Do it yourself when the task is small, needs this conversation's context, is a
-quick lookup, or requires tools only this session has (connectors, artifacts).
-Delegating a five-line edit costs more than doing it.
+quick lookup, or requires tools only this session has (connectors, artifacts,
+host-only UI). Delegating a five-line edit costs more than doing it.
 
 ## Picking an agent
 
 | Agent | Reach for it when |
 |---|---|
 | `codex` | Surgical code changes, repo-wide refactors, patch-shaped output. Most predictable for "edit these files and stop". Reports token usage. |
+| `claude` | Deep reasoning, code review, multi-file engineering, architectural critique. Exec mode returns JSON with token usage and resumes with `--resume`; a strong second opinion on cross-vendor designs. |
 | `kimi` | Very large context (up to 1M tokens), whole-repo understanding, long-horizon analysis. ACP configOptions also offer GLM-5.3 models and thinking levels. |
 | `opencode` | You need a specific provider/model (`model: "provider/model"`). BYOK models here don't touch any subscription quota — the overflow lane. |
 | `antigravity` | Google Antigravity: Gemini/Claude models, browser and computer tools, subagents. Pass `agent_name` for a named agent. |
 | `dsh` | DeepSeek models, cheap and fast (flash) or strong (v4-pro), billed per token or account balance — no 5-hour subscription window. Good default for bulk work. |
 
-When unsure: `codex` for code, `kimi` for reading/analysis, `dsh` for cheap
-bulk, `opencode` when a specific model is required.
+When unsure: `codex` for code, `claude` for review/architecture, `kimi` for
+reading/analysis, `dsh` for cheap bulk, `opencode` when a specific model is
+required.
 
 ## Routing and quota (the orchestration playbook)
 
@@ -62,7 +71,13 @@ version:
 
 - **You are the scheduler.** There is no automatic router — pick the agent per
   task from the table above, and spread independent tasks across vendors so the
-  five subscriptions act as five parallel quota lanes.
+  six CLIs act as up to six parallel quota lanes. A `claude` target may share
+  the Anthropic subscription of a Claude host, so treat those two as the same
+  lane in that case; from the other three hosts it is a separate lane.
+- **Any host can orchestrate the rest.** Whichever host loaded this skill
+  (Antigravity, Codex, Claude Code, DSH), the same `list_agents` /
+  `delegate_task` tools reach all six CLIs. Do not assume the host's own vendor
+  is the only or default worker.
 - **Check the lanes before spreading a batch.** `usage_report` aggregates the
   recent history per vendor (task counts, success/failure, duration, token
   usage over the last N days, day or week buckets); each `list_agents` entry
@@ -70,14 +85,19 @@ version:
   failure rate or heavy token burn this week, and prefer a fresh lane for bulk
   work.
 - **Tier the work.** Mechanical/bulk tasks → `dsh` (flash) or `opencode` BYOK.
-  Hard, quality-critical tasks → `codex`, `dsh` v4-pro, or `antigravity` with
-  high effort. Keep Claude's own turns for decomposition, integration, review.
+  Hard, quality-critical tasks → `codex`, `claude`, `dsh` v4-pro, or
+  `antigravity` with high effort. Keep the host's own turns for decomposition,
+  integration, and final review.
 - **Fall over, don't retry.** If a task fails with rate-limit/auth/quota errors
   (check `error` and `stderr_tail`), re-delegate the same brief to a different
-  vendor instead of retrying the same one.
+  vendor instead of retrying the same one. Typical swaps: `codex` ↔ `claude`
+  (implementation/review), `kimi` ↔ `opencode` (reading), `antigravity` ↔
+  `claude` (holistic/multimodal review), any → `opencode` BYOK (overflow).
 - **Resume beats re-brief.** `resume_task` continues the vendor session with
   its context intact — much cheaper than a fresh delegation that re-reads the
-  repo.
+  repo. All six agents support it: the four ACP agents via
+  `session/load`/`session/resume`, `codex` via `codex exec resume`, and `claude`
+  via `--resume`.
 - **Review across vendors.** For risky changes, have one vendor implement and
   another review; different model families catch different mistakes.
 
@@ -117,7 +137,7 @@ Without `cwd`, the job runs in a scratch directory under the work root
    shows the CLI's own noise.
 3. `task_status {task_id}` — cheap state check, or omit `task_id` to list recent
    jobs. ACP tasks also report `stop_reason` and token `usage` when the vendor
-   sends them.
+   sends them; `codex` and `claude` report usage in their JSON results.
 
 Do not re-delegate the same work because a job is slow. One `task_result` with a
 generous `wait_ms` plus an occasional `task_log` is cheaper than spawning a
@@ -127,9 +147,9 @@ duplicate.
 
 `resume_task {task_id, prompt}` continues the same CLI session — it keeps the
 agent's own context, so the follow-up can be short ("now add tests for the
-change"). It creates a **new** task id pointing at the same session. All five
-agents support it (ACP agents via `session/load` or `session/resume`; codex via
-`codex exec resume`).
+change"). It creates a **new** task id pointing at the same session. All six
+agents support it (ACP agents via `session/load` or `session/resume`; `codex`
+via `codex exec resume`; `claude` via `--resume`).
 
 Resume only works within the same working directory and while the vendor's
 session files still exist. For a different direction, delegate fresh instead.
@@ -139,9 +159,10 @@ session files still exist. For a different direction, delegate fresh instead.
 A task's `status` is `succeeded`, `failed`, `timeout`, `canceled`, or
 `interrupted`. For anything but success, read `error` and `stderr_tail` — they
 usually name the cause (missing auth, bad flag, rate limit). Common causes:
-the CLI is not logged in (`codex login`, `kimi login`, `opencode auth login`,
-or boot `dsh` once), or `codex` was pointed at a directory outside a git repo
-(it is handled automatically, but worth knowing).
+the CLI is not logged in (run `codex login`; run `claude` once to sign in or set
+`ANTHROPIC_API_KEY`; `kimi login`; `opencode auth login`; or boot `dsh` once),
+or `codex` was pointed at a directory outside a git repo (it is handled
+automatically, but worth knowing).
 
 Report the failure to the user with the actual message rather than silently
 retrying a different agent — but do offer the fallback vendor as the fix.
@@ -159,9 +180,10 @@ user to set `AGENT_BRIDGE_PROXY` or run:
 node <plugin>/server/doctor.mjs
 ```
 
-The doctor performs a live ACP handshake per agent (initialize + session/new,
-no tokens spent) and verifies that the flags in each adapter still exist in that
-CLI's `--help`, which is the fastest way to diagnose a post-upgrade breakage.
+The doctor performs a live ACP handshake per ACP agent (initialize +
+session/new, no tokens spent) and verifies that the flags in each adapter still
+exist in that CLI's `--help`, which is the fastest way to diagnose a
+post-upgrade breakage.
 
 ## Boundaries
 
