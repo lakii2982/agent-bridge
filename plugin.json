@@ -7,6 +7,8 @@
   "author": {
     "name": "lakii2982"
   },
+  "homepage": "https://github.com/lakii2982/agent-bridge",
+  "repository": "https://github.com/lakii2982/agent-bridge",
   "suggestedPrompts": [
     "List the available local agents and show their 7-day usage and quota hints.",
     "Have Codex implement a small change and Kimi Code review the affected code in parallel.",

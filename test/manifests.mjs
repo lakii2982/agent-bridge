@@ -178,7 +178,7 @@ check(
 check(
   'antigravity manifest has the expected fields',
   isDeepStrictEqual(Object.keys(antigravityPlugin ?? {}).sort(), [
-    'author', 'description', 'displayName', 'logo', 'name', 'suggestedPrompts', 'version',
+    'author', 'description', 'displayName', 'homepage', 'logo', 'name', 'repository', 'suggestedPrompts', 'version',
   ]),
 );
 check(

@@ -13,6 +13,8 @@
 ## 一条命令装好
 
 ```bash
+git clone https://github.com/lakii2982/agent-bridge.git
+cd agent-bridge
 ./install.sh
 ```
 
@@ -201,7 +203,7 @@ CLI 子进程）发一次请求，确认子进程拿到的 `HTTPS_PROXY` 真的�
 
 ## 项目维护
 
-源码只在本目录维护，用本地 git 管理，**不推远端**。Claude、Antigravity、DSH 注册后直接从本目录读取，改完代码新开会话即生效；Codex 会把插件复制进缓存，改完要重跑 `./install.sh` 刷新。`./install.sh` 负责登记/修复注册、生成 Antigravity/DSH 的宿主清单与软链（以及清理旧安装器的遗留），不再是复制文件。
+仓库托管于 GitHub：[lakii2982/agent-bridge](https://github.com/lakii2982/agent-bridge)。Claude、Antigravity、DSH 注册后直接从本地克隆目录读取，改完代码新开会话即生效；Codex 会把插件复制进缓存，改完要重跑 `./install.sh` 刷新。`./install.sh` 负责登记/修复注册、生成 Antigravity/DSH 的宿主清单与软链（以及清理旧安装器的遗留），不再是复制文件。
 
 ```
 .
@@ -274,3 +276,7 @@ CLI 子进程）发一次请求，确认子进程拿到的 `HTTPS_PROXY` 真的�
   漂移，解析类改动在 `adapters.mjs` 的 `parse()`。ACP 路径不依赖各家的输出格式，天然免疫
   这类漂移。
 - dsh 的 exec 降级（`dsh headless`）没有续聊能力；ACP 正常时续聊走 `session/resume`。
+
+## License
+
+[MIT](LICENSE)

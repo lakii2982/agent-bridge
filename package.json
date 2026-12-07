@@ -6,6 +6,14 @@
   "description": "Delegate independent work to local agent CLIs (Codex, Claude Code, Kimi Code, OpenCode, Antigravity, DeepSeek Harness) as asynchronous external subagents over ACP or exec.",
   "author": "lakii2982",
   "license": "MIT",
+  "homepage": "https://github.com/lakii2982/agent-bridge#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lakii2982/agent-bridge.git"
+  },
+  "bugs": {
+    "url": "https://github.com/lakii2982/agent-bridge/issues"
+  },
   "icon": "./assets/logo.svg",
   "keywords": [
     "dsh",
