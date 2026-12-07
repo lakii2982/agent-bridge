@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Agent Bridge",
+    "description": "通过 ACP 或 exec 将独立任务异步委派给本机的 Codex、Claude Code、Kimi Code、OpenCode、Antigravity 和 DeepSeek Harness 子代理。"
+  }
+}

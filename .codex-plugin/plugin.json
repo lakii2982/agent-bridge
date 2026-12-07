@@ -1,7 +1,7 @@
 {
   "name": "agent-bridge",
-  "version": "0.6.0",
-  "description": "Delegate independent work to local agent CLIs (Codex, Kimi Code, OpenCode, Antigravity, DeepSeek Harness) as asynchronous external subagents over ACP or exec.",
+  "version": "0.7.0",
+  "description": "Delegate independent work to local agent CLIs (Codex, Claude Code, Kimi Code, OpenCode, Antigravity, DeepSeek Harness) as asynchronous external subagents over ACP or exec.",
   "author": {
     "name": "lakii2982"
   },
@@ -11,6 +11,7 @@
     "delegation",
     "orchestration",
     "codex",
+    "claude",
     "kimi",
     "opencode",
     "antigravity",
@@ -21,5 +22,22 @@
     "acp"
   ],
   "skills": "./skills/",
-  "mcpServers": "./.mcp.codex.json"
+  "mcpServers": "./.mcp.codex.json",
+  "interface": {
+    "displayName": "Agent Bridge",
+    "shortDescription": "Delegate tasks asynchronously to local Claude Code, Codex, Kimi, Antigravity, OpenCode, and DSH CLIs",
+    "longDescription": "Orchestrate local agent CLIs over ACP or exec. Run independent tasks in parallel and collect their results from the originating session.",
+    "developerName": "lakii2982",
+    "category": "Developer Tools",
+    "capabilities": ["Interactive", "Write"],
+    "defaultPrompt": [
+      "List the available local agents and show their 7-day usage and quota hints.",
+      "Have Codex implement a small change and Kimi Code review the affected code in parallel.",
+      "Show me the Agent Bridge usage report for the last 7 days."
+    ],
+    "brandColor": "#2563EB",
+    "composerIcon": "./assets/logo.svg",
+    "logo": "./assets/logo.svg",
+    "screenshots": []
+  }
 }

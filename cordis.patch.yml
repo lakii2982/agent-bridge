@@ -1,0 +1,15 @@
+- insert:
+    - id: agent-bridge-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: agent-bridge
+        transport: stdio
+        command: /bin/sh
+        args:
+          - !!js |-
+            (() => {
+              const path = process.getBuiltinModule('node:path')
+              const root = process.env.AGENT_BRIDGE_ROOT ||
+                path.join(ctx.get('profileContext').dir, 'node_modules', 'agent-bridge')
+              return path.resolve(root, 'bin', 'launch.sh')
+            })()
