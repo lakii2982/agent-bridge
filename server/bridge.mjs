@@ -16,6 +16,7 @@ import { primeProxy, proxyInfo } from './lib/proxy.mjs';
 import {
   WORK_DIR,
   ensureDirs,
+  listCorruptTaskIds,
   listTasks,
   newTaskId,
   readTask,
@@ -24,6 +25,7 @@ import {
   taskDir,
   taskPaths,
   updateTask,
+  withTaskLock,
   writeJsonAtomic,
 } from './lib/store.mjs';
 import { aggregateUsage, quotaHints } from './lib/usage.mjs';
@@ -84,23 +86,48 @@ function liveStatus(task) {
   if (task.status !== 'running' && task.status !== 'starting') return task;
   if (task.runnerPid && isAlive(task.runnerPid)) return task;
   // Runner vanished without writing a terminal state (host reboot, app kill).
-  const reconciled = {
-    ...task,
-    status: 'interrupted',
-    error:
-      task.error ??
-      'the runner process is gone and left no final state (host restart or forced kill)',
-  };
-  try {
-    updateTask(task.id, {
-      status: reconciled.status,
-      error: reconciled.error,
+  // Compare-then-write under the task lock: the runner may have finished
+  // between our read and this write, and a stale "running" read must not
+  // clobber that terminal state.
+  return withTaskLock(task.id, () => {
+    const fresh = readTask(task.id);
+    if (!fresh) return task;
+    if (fresh.status !== 'running' && fresh.status !== 'starting') return fresh;
+    if (fresh.runnerPid && isAlive(fresh.runnerPid)) return fresh;
+    const reconciled = {
+      ...fresh,
+      status: 'interrupted',
+      error:
+        fresh.error ??
+        'the runner process is gone and left no final state (host restart or forced kill)',
       finishedAt: new Date().toISOString(),
-    });
-  } catch {
-    // best effort
+      updatedAt: new Date().toISOString(),
+    };
+    try {
+      writeJsonAtomic(taskPaths(fresh.id).task, reconciled);
+    } catch {
+      // best effort
+    }
+    return reconciled;
+  });
+}
+
+/** Read a task, distinguishing a missing id from an unparseable task.json. */
+function readTaskOrThrow(id) {
+  const task = readTask(id);
+  if (task) return task;
+  if (listCorruptTaskIds().includes(id)) {
+    throw new Error(
+      `task ${id} exists but its task.json is corrupt; the state could not be read (see bridge stderr)`,
+    );
   }
-  return reconciled;
+  throw new Error(`no such task: ${id}`);
+}
+
+function corruptTaskNote() {
+  const ids = listCorruptTaskIds();
+  if (!ids.length) return null;
+  return `${ids.length} task.json file(s) could not be parsed and are omitted: ${ids.join(', ')}`;
 }
 
 function summarize(task) {
@@ -339,8 +366,7 @@ function toolDelegate(args = {}) {
 }
 
 function toolResume(args = {}) {
-  const parent = readTask(args.task_id);
-  if (!parent) throw new Error(`no such task: ${args.task_id}`);
+  const parent = readTaskOrThrow(args.task_id);
   const live = liveStatus(parent);
   // Check capability before session id: "this agent cannot resume at all" is a
   // more useful answer than "this particular task has no session id".
@@ -368,8 +394,7 @@ function toolResume(args = {}) {
 
 function toolStatus(args = {}) {
   if (args.task_id) {
-    const task = readTask(args.task_id);
-    if (!task) throw new Error(`no such task: ${args.task_id}`);
+    const task = readTaskOrThrow(args.task_id);
     const live = liveStatus(task);
     const extra = {
       result_preview: null,
@@ -382,10 +407,15 @@ function toolStatus(args = {}) {
     return { ...summarize(live), ...extra };
   }
   const tasks = listTasks({ limit: 20 }).map((task) => summarize(liveStatus(task)));
+  const corruptNote = corruptTaskNote();
+  const note = [tasks.length ? null : 'No delegated tasks yet.', corruptNote]
+    .filter(Boolean)
+    .join(' ');
   return {
     count: tasks.length,
     tasks,
-    note: tasks.length ? undefined : 'No delegated tasks yet.',
+    note: note || undefined,
+    corrupt_task_ids: corruptNote ? listCorruptTaskIds() : undefined,
   };
 }
 
@@ -394,8 +424,7 @@ async function toolResult(args = {}) {
   const waitMs = Math.min(Math.max(Number(args.wait_ms) || 0, 0), 120000);
   const deadline = Date.now() + waitMs;
 
-  let task = readTask(args.task_id);
-  if (!task) throw new Error(`no such task: ${args.task_id}`);
+  let task = readTaskOrThrow(args.task_id);
   task = liveStatus(task);
 
   while (
@@ -439,9 +468,7 @@ async function toolResult(args = {}) {
 
 function toolLog(args = {}) {
   if (!args.task_id) throw new Error('task_id is required');
-  const stored = readTask(args.task_id);
-  if (!stored) throw new Error(`no such task: ${args.task_id}`);
-  const task = liveStatus(stored);
+  const task = liveStatus(readTaskOrThrow(args.task_id));
   const paths = taskPaths(task.id);
   const lines = Math.min(Math.max(Number(args.tail_lines) || 80, 1), 2000);
   const stream = args.stream === 'stderr' ? 'stderr' : 'stdout';
@@ -457,8 +484,7 @@ function toolLog(args = {}) {
 
 function toolCancel(args = {}) {
   if (!args.task_id) throw new Error('task_id is required');
-  const task = readTask(args.task_id);
-  if (!task) throw new Error(`no such task: ${args.task_id}`);
+  const task = readTaskOrThrow(args.task_id);
   if (task.status !== 'running' && task.status !== 'starting') {
     return { task_id: task.id, status: task.status, canceled: false, note: 'task already finished' };
   }
@@ -478,11 +504,41 @@ function toolCancel(args = {}) {
     }
   }
 
-  updateTask(task.id, {
-    canceledAt: new Date().toISOString(),
-    status: signaled ? 'running' : 'canceled',
-    error: signaled ? 'cancel requested; awaiting runner shutdown' : 'runner was already gone',
+  // Compare-then-write under the task lock: the runner may have written a
+  // terminal state while we were signalling, and that must win over ours.
+  // A normal cancel only records intent — no error field — so the runner's
+  // final "canceled by user" is the only outcome the caller sees.
+  const now = new Date().toISOString();
+  const outcome = withTaskLock(task.id, () => {
+    const fresh = readTask(task.id);
+    if (!fresh || (fresh.status !== 'running' && fresh.status !== 'starting')) {
+      return { finished: true, status: fresh?.status ?? 'canceled' };
+    }
+    const next = signaled
+      ? { ...fresh, cancelRequestedAt: now, updatedAt: now }
+      : {
+          ...fresh,
+          status: 'canceled',
+          error: 'canceled by user',
+          finishedAt: now,
+          updatedAt: now,
+        };
+    try {
+      writeJsonAtomic(taskPaths(task.id).task, next);
+    } catch {
+      // best effort: the signal (if any) still ends the run
+    }
+    return { finished: false, status: next.status };
   });
+
+  if (outcome.finished) {
+    return {
+      task_id: task.id,
+      status: outcome.status,
+      canceled: false,
+      note: 'task finished before the cancel was recorded',
+    };
+  }
 
   return {
     task_id: task.id,
@@ -505,7 +561,12 @@ function toolUsageReport(args = {}) {
     }
     agent = args.agent;
   }
-  return aggregateUsage({ days, granularity, agent });
+  const report = aggregateUsage({ days, granularity, agent });
+  // aggregateUsage just read every task, so listCorruptTaskIds reflects this
+  // scan. Surface unparseable files instead of silently dropping them.
+  const corruptNote = corruptTaskNote();
+  if (corruptNote) report.notes.push(corruptNote);
+  return report;
 }
 
 // ---------------------------------------------------------------------------

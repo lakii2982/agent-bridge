@@ -347,6 +347,7 @@ try {
     if (!['running', 'starting'].includes(payload.status)) { slowDone = payload; break; }
   }
   check(slowDone?.status === 'canceled', `cancel ended the exec task (${slowDone?.status})`, slowDone);
+  check(slowDone?.error === 'canceled by user', 'exec cancel records a neutral error', slowDone?.error);
 
   const slowAcp = await tool('delegate_task', { agent: 'kimi', prompt: 'long job __SLEEP__', cwd: PROJ });
   await sleep(1200);
@@ -359,6 +360,17 @@ try {
     if (!['running', 'starting'].includes(payload.status)) { slowAcpDone = payload; break; }
   }
   check(slowAcpDone?.status === 'canceled', `cancel ended the ACP task (${slowAcpDone?.status})`, slowAcpDone);
+  check(
+    slowAcpDone?.stop_reason === 'cancelled',
+    'ACP cancel was delivered over the protocol before SIGTERM',
+    slowAcpDone?.stop_reason,
+  );
+  check(slowAcpDone?.error === 'canceled by user', 'ACP cancel records a neutral error', slowAcpDone?.error);
+  check(
+    !/ACP server exited|signal SIGTERM/.test(slowAcpDone?.error ?? ''),
+    'ACP cancel does not surface the runner kill as the cause',
+    slowAcpDone?.error,
+  );
 
   console.log('\n[9] error paths');
   const badAgent = await tool('delegate_task', { agent: 'nope', prompt: 'x' });
