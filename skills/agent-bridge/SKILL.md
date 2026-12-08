@@ -20,8 +20,9 @@ Four of the six speak **ACP** (Agent Client Protocol) natively — the bridge
 drives a real session (`session/new` → `session/prompt`, progress via
 `session/update`, resume via `session/load`/`session/resume`). `codex` stays on
 its official `codex exec --json` headless protocol, and `claude` uses
-`claude -p --output-format json`. If an ACP handshake fails, the task
-automatically falls back to that CLI's exec mode.
+`claude -p --output-format json`. If an ACP handshake fails, a **fresh** task
+falls back to that CLI's exec mode; resume tasks never fall back (they would
+lose the session context).
 
 Two things make this different from a host's built-in subagent feature:
 
@@ -95,7 +96,7 @@ version:
   `claude` (holistic/multimodal review), any → `opencode` BYOK (overflow).
 - **Resume beats re-brief.** `resume_task` continues the vendor session with
   its context intact — much cheaper than a fresh delegation that re-reads the
-  repo. All six agents support it: the four ACP agents via
+  repo. All six can resume over their native session: the four ACP agents via
   `session/load`/`session/resume`, `codex` via `codex exec resume`, and `claude`
   via `--resume`. One caveat: an ACP handshake failure falls back to exec only
   for **fresh** tasks — resume tasks never fall back, and `dsh` in particular

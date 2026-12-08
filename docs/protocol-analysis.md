@@ -72,7 +72,7 @@ ACP（Agent Client Protocol）是 Zed 发起、JetBrains 共同维护的开放�
 ## 对 agent-bridge 的改造建议
 
 1. **runner 增加 ACP client 模式**：spawn `<cli> acp …` → `initialize` → `session/new {cwd}` → `session/prompt` → 收 `session/update` 直到 turn 结束；结果取最后的 agent_message。进程生命周期、任务目录、超时、取消（协议 cancel + SIGTERM 兜底）都不变。
-2. **adapters.mjs 收敛**：每家只剩「acp 启动参数 + 无人值守怎么开 + 模型/档位怎么设 + 已知怪癖」；parse()/buildRun()/buildResume() 的 4 套实现退役。exec 路径保留为 per-agent fallback（ACP 握手失败自动降级，doctor 里加一项 ACP 探测）。
+2. **adapters.mjs 收敛**：每家只剩「acp 启动参数 + 无人值守怎么开 + 模型/档位怎么设 + 已知怪癖」；parse()/buildRun()/buildResume() 的 4 套实现退役。exec 路径保留为 per-agent fallback（仅新任务的 ACP 握手失败自动降级；续聊任务不降级，doctor 里加一项 ACP 探测）。
 3. **权限统一**：bridge 在 `session/request_permission` 里自动批准（现在的语义就是 full-autonomy）；agy 用 `--dangerously-skip-permissions`，kimi 把 mode 设成 yolo/auto，opencode 自动响应权限请求。
 4. **续聊统一**：用 ACP 的 load/resume 能力替换四个私有 flag；task.json 里存 ACP sessionId（现在的 sessionId 字段语义不变，值换成 ACP 的）。
 5. **进度直播**：`session/update` 的工具调用/消息分块写进 stdout.log，`task_log` 从此拿到结构化进度（现有「已知边界：不做流式」可以改掉）。

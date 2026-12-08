@@ -25,7 +25,7 @@ cd agent-bridge
 | 注册 Claude 本地市场 | `claude plugin marketplace add <本目录>` | 市场名 `agent-bridge-local`，已存在就跳过；没装 `claude` CLI 只提示跳过，不影响另外三个宿主 |
 | 安装 Claude 插件 | `claude plugin install agent-bridge@agent-bridge-local`（用户级） | 插件会被 Claude **复制**进 `~/.claude/plugins/cache/…`（与 Codex 一样，不是就地读取）；已安装时每次重跑 `./install.sh` 都会执行 `claude plugin update` 刷新缓存副本（重启宿主后生效，更新失败会回退卸装重装并明确告警）；MCP server 和技能由插件自带（`.mcp.json`、`skills/`），不再需要手工注册或复制 |
 | 注册 Codex 市场 | `codex plugin marketplace add <本目录>` | 读 `.agents/plugins/marketplace.json`；没装 codex CLI 就跳过 |
-| 安装 Codex 插件 | `codex plugin add agent-bridge@agent-bridge-local` | codex 会把插件**复制**进 `~/.codex/plugins/cache/…`（与 Claude 的就地读取不同），所以这一步每次重跑都会先卸再装，刷新缓存副本；清单在 `.codex-plugin/plugin.json`，MCP 声明在 `.mcp.codex.json`（codex 的 Agent Plugins 校验只接受 `./` 相对命令，且无人值守需要 `default_tools_approval_mode: "approve"`） |
+| 安装 Codex 插件 | `codex plugin add agent-bridge@agent-bridge-local` | codex 也会把插件**复制**进 `~/.codex/plugins/cache/…`（和 Claude 一样是缓存副本，不是就地读取），所以这一步每次重跑都会先卸再装，刷新缓存副本；清单在 `.codex-plugin/plugin.json`，MCP 声明在 `.mcp.codex.json`（codex 的 Agent Plugins 校验只接受 `./` 相对命令，且无人值守需要 `default_tools_approval_mode: "approve"`） |
 | 安装 Antigravity 插件 | `$AGY_CONFIG_DIR/plugins/agent-bridge/`（默认 `~/.gemini/config`） | 软链 `plugin.json`、`skills/`、`assets/`、`README.md`；用 node 生成 `mcp_config.json`，MCP 命令是 `/bin/sh` + **绝对路径**的 `bin/launch.sh`；不碰用户的 `config.json`；找到 `agy` 时再尽力执行 `agy plugin enable agent-bridge` |
 | 链接 DSH bundle | `$DSH_HOME/profiles/{desktop,web}/node_modules/agent-bridge` | 对已存在且有 `package.json` 的 profile，写入 `dependencies["agent-bridge"] = "link:<本目录>"`，并把 `agent-bridge` 追加进 `dsh.profile.bundles`（保留原有 bundle，2 空格缩进 + 末尾换行，临时文件 + rename 原子落盘） |
 | 链接 DSH 技能 | `$DSH_HOME/skills/agent-bridge` -> `<本目录>/skills/agent-bridge` | DSH 的文件系统技能加载器据此发现 `agent-bridge` 技能；`$DSH_HOME/skills` 不存在会创建 |
@@ -143,9 +143,9 @@ node <插件目录>/server/doctor.mjs
 
 全自动档位，无人值守。可以拿来审：
 
-| Agent | 主路径（ACP） | 降级路径（exec，握手失败时自动启用） |
+| Agent | 主路径（ACP） | 降级路径（exec，仅新任务握手失败时自动启用） |
 |---|---|---|
-| codex | —（无原生 ACP） | `codex exec [--skip-git-repo-check] --json --sandbox danger-full-access -o result.md [-m M] "<prompt>"`；续聊 `codex exec resume <thread_id> ...` |
+| codex | —（无原生 ACP） | `codex exec [--skip-git-repo-check] --json --sandbox danger-full-access -o result.md [-m M] "<prompt>"`；续聊 `codex exec resume <thread_id> --config sandbox_mode="danger-full-access" ...` |
 | claude | —（无原生 ACP） | `claude -p "<prompt>" --output-format json --dangerously-skip-permissions [--model M]`；续聊加 `--resume <session_id>` |
 | kimi | `kimi acp` → session/new →（set_mode yolo、set_config_option model）→ session/prompt | `kimi -p "<prompt>" --output-format stream-json [-m M]`；续聊加 `-S <session_id>` |
 | opencode | `opencode acp` → 同上（私有 server 进程，非共享后台服务） | `opencode run "<prompt>" --auto --format json [-m provider/model] [--agent NAME]`；续聊 `--session <ses_id>` |
