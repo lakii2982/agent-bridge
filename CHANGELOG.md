@@ -2,6 +2,29 @@
 
 记录每个版本的改动，新的在最上面。版本号写在 `.claude-plugin/plugin.json`、`.claude-plugin/marketplace.json`、`.codex-plugin/plugin.json`、`plugin.json`、`package.json` 和 `server/bridge.mjs` 的 `VERSION`，发版时一起改（`test/run.sh manifests` 会核对）并打 `vX.Y.Z` 标签。
 
+## [0.7.1] - 2026-12-08
+
+### 修复
+
+- **任务状态写入串行化**：`updateTask` 现在持有按任务粒度的锁文件（`task.json.lock`，`open('wx')` 短退避、5 秒 stale 破除、finally 释放）并合并到磁盘最新的 task.json 上；`liveStatus` 与 `cancel_task` 的读-比较-写也在同一把锁内完成，finish 不再被过期的 cancel/interrupted 写入覆盖。新增跨进程韧性测试：两个 Node worker 各写 100 次不同字段，双方写入全部存活。
+- **取消真正走完协议**：收到 SIGTERM/SIGINT 后 runner 先给 ACP 发 `session/cancel`，最多等 2 秒让 prompt 以 `stopReason cancelled` 收尾，再 SIGTERM 进程组、2 秒后 SIGKILL；exec 路径立即发信号、2 秒后 SIGKILL。被取消任务的错误落为 `canceled by user` 而非 `ACP server exited (signal SIGTERM)`；`cancel_task` 只记 `cancelRequestedAt`，锁内重读让 runner 写入的终态优先。
+- **损坏 task.json 可诊断**：`readTask` 对每个损坏文件记一次日志并记住 id；task_status 列表在 note/corrupt_task_ids 里报告损坏 id，单个查询给出清晰错误，usage_report 附同样注记。
+- **委派任务错误与续聊上下文保留**：Antigravity 的终态错误如实上报、流式 delta 正确拼装；log/result 轮询对缺失任务返回错误而非沉默；ACP resume 失败后不再回退 exec（全新任务保留回退）；codex resume 补上 `--config sandbox_mode="danger-full-access"`（对 codex 0.174.0 实测验证）。
+- **代理处理**：SOCKS 走 `ALL_PROXY`；嗅探到的监听端口用有界 HTTP CONNECT 探测验证后才信任，显式 `AGENT_BRIDGE_PROXY` 按原样信任；childEnv 合并顺序修正，HTTP 代理变量不再漏进 SOCKS-only 启动；`list_agents` 输出对代理凭据脱敏。
+- **安装器更安全**：重复安装改为 `claude plugin update`（失败回退卸载+安装，再不行给明确警告），文档不再宣称 Claude 插件原地读取（实际是 `~/.claude/plugins/cache/` 缓存副本）；`link_path` 遇到真实文件/目录改为备份成 `<path>.bak.<时间戳>` 而不是 `rm -rf`，legacy 清理同理，保持幂等；删除从未被消费的死文件根目录 `mcp_config.json`；`find_node` 去重为共享的 `bin/find-node.sh`（`bin/launch.sh` 与 `install.sh` 同源引用）。
+- **清理无用状态**：删掉无人读取的持久化字段、done 标记和 doctor 空 notes 字段；恢复交互式 login shell 让 zsh 读 `.zshrc`；stale 锁 2 秒后回收并强制 3 秒等待上限；OpenCode 嵌套 part 无可用文本时保留顶层 text。
+
+### 性能
+
+- **list_agents 不再卡住 MCP 循环**：`--version` 探测改为异步并发（单个 5 秒上限），一个慢/挂死的 CLI 不再把 stdio 循环阻塞最长 48 秒；配额聚合按 task id 里的时间戳跳过窗口外的 task.json（留 1 天余量），不再全量扫描。
+- **PATH 只解析一次**：bridge 解析一次 PATH 并经 `AGENT_BRIDGE_HOST_PATH` 传给 detached runner，login shell 用 `-lc` 替代 `-ilc`（保留 6 秒超时与 basePath 兜底）。
+- **doctor 并发探测**：agent/help/ACP/网络探测并行，全局 60 秒截止（分项 5/10/10/2.5 秒上限），`--json` 形状与退出码不变；新增 `--strict` 让 doctor 失败以非零退出（默认仍友好返回 0）。
+- 只有 codex 跑 `git rev-parse`（唯一读 inGitRepo 的适配器）；ACP 收尾宽限从 3s+1.5s 降到 500ms+500ms，终态更快落盘且仍能捕获迟到的 usage_update；`task_status` 预览改为结果尾部而非前 800 字符。
+
+### 测试
+
+- 全量 278 项断言通过（manifests 43、e2e 172、resilience 20、proxy 43）；新增探测并发/超时、代理脱敏、时间戳窗口过滤、跨进程并发写、ACP 取消到达协议层等覆盖。`package.json` 补 `"engines": {"node": ">=18"}`（DSH 内嵌片段需 Node ≥ 22.3，已在文档说明分界）。
+
 ## [0.7.0] - 2026-12-07
 
 ### 新增

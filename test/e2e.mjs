@@ -183,7 +183,7 @@ try {
   console.log('\n[1] MCP handshake');
   const init = await rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
   check(init.result?.serverInfo?.name === 'agent-bridge', 'initialize returns serverInfo', init.result);
-  check(init.result?.serverInfo?.version === '0.7.0', 'initialize reports bridge version 0.7.0', init.result?.serverInfo);
+  check(init.result?.serverInfo?.version === '0.7.1', 'initialize reports bridge version 0.7.1', init.result?.serverInfo);
   check(init.result?.protocolVersion === '2024-11-05', 'protocolVersion echoed');
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
 

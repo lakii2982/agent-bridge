@@ -32,7 +32,7 @@ import { aggregateUsage, quotaHints } from './lib/usage.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER = path.join(HERE, 'runner.mjs');
-const VERSION = '0.7.0';
+const VERSION = '0.7.1';
 const MAX_RESULT_CHARS = 12000;
 const PROBE_TIMEOUT_MS = 5000;
 const execFileAsync = promisify(execFile);

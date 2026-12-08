@@ -1,6 +1,6 @@
 {
   "name": "agent-bridge",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Delegate independent work to local agent CLIs (Codex, Claude Code, Kimi Code, OpenCode, Antigravity, DeepSeek Harness) as asynchronous external subagents over ACP or exec.",
   "author": {
     "name": "lakii2982"
