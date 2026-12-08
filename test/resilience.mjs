@@ -8,7 +8,7 @@ const PLUGIN = path.resolve(HERE, '..');
 const ROOT = process.env.AB_TEST_ROOT || '/tmp/agent-bridge-test';
 const MOCK_BIN = path.join(ROOT, 'bin');
 const PROJ = path.join(ROOT, 'proj');
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 
 const BRIDGE = path.join(PLUGIN, 'server', 'bridge.mjs');
@@ -152,6 +152,34 @@ try {
     check(false, 'concurrent update workers ran', error.message);
   }
 
+  const lockPath = path.join(lockDir, 'task.json.lock');
+  const updateWithLock = (id, timeout) => spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { updateTask } from ${JSON.stringify(storeUrl)};
+    updateTask(${JSON.stringify(id)}, { recovered: true });
+  `], {
+    env: { ...process.env, AGENT_BRIDGE_HOME: lockHome },
+    encoding: 'utf8',
+    timeout,
+  });
+  fs.writeFileSync(lockPath, '');
+  const staleTime = new Date(Date.now() - 2500);
+  fs.utimesSync(lockPath, staleTime, staleTime);
+  const recovered = updateWithLock(lockId, 1800);
+  check(recovered.status === 0 && JSON.parse(fs.readFileSync(path.join(lockDir, 'task.json'), 'utf8')).recovered,
+    'a lock older than two seconds is reclaimed', recovered.error?.message ?? recovered.stderr);
+
+  // A directory at the lock path simulates a stale lock that cannot be removed.
+  // Retrying it must still respect the synchronous wait deadline.
+  const blockedId = 't_blocked_lock';
+  const blockedDir = path.join(lockHome, 'tasks', blockedId);
+  const blockedLock = path.join(blockedDir, 'task.json.lock');
+  fs.mkdirSync(blockedLock, { recursive: true });
+  fs.utimesSync(blockedLock, staleTime, staleTime);
+  fs.writeFileSync(path.join(blockedDir, 'task.json'), '{}');
+  const blocked = updateWithLock(blockedId, 5000);
+  check(blocked.status === 1 && /timed out waiting for task lock/.test(blocked.stderr),
+    'an unreclaimable lock times out within the shorter wait budget', blocked.error?.message ?? blocked.stderr);
+
   console.log('\n[F] corrupt task.json is reported, not silently dropped');
   const c3 = makeClient(baseEnv);
   await c3.rpc('initialize', {});
@@ -176,6 +204,10 @@ try {
     env: process.env,
     log: () => {},
   });
+  idle.onSessionUpdate({
+    update: { sessionUpdate: 'agent_message_chunk', content: [{ text: 'First ' }, { content: 'second' }] },
+  });
+  check(idle.answer === 'First second', 'ACP flattens text and content blocks', idle.answer);
   idle.start();
   await sleep(200);
   const closeStart = Date.now();

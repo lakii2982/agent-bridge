@@ -4,7 +4,6 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { getAgent } from '../server/adapters.mjs';
-import { taskIdTooOld } from '../server/lib/usage.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN = path.resolve(HERE, '..');
@@ -12,6 +11,10 @@ const ROOT = process.env.AB_TEST_ROOT || '/tmp/agent-bridge-test';
 const MOCK_BIN = path.join(ROOT, 'bin');
 const PROJ = path.join(ROOT, 'proj');
 const ACP_FAIL = path.join(ROOT, 'acp-fail');
+
+// The usage helpers read the mock store in this process as well as in the bridge.
+process.env.AGENT_BRIDGE_HOME = path.join(ROOT, 'state');
+const { normalizeUsage, quotaHints, taskIdTooOld } = await import('../server/lib/usage.mjs');
 
 const BRIDGE = path.join(PLUGIN, 'server', 'bridge.mjs');
 const CLAUDE_MOCK = path.join(MOCK_BIN, 'claude');
@@ -53,6 +56,7 @@ let buf = '';
 const pending = new Map();
 let nextId = 1;
 const stderrChunks = [];
+const createdTaskIds = new Set();
 
 child.stderr.on('data', (d) => stderrChunks.push(String(d)));
 child.stdout.on('data', (d) => {
@@ -78,13 +82,20 @@ function rpc(method, params) {
   });
 }
 
-async function tool(name, args = {}) {
-  const res = await rpc('tools/call', { name, arguments: args });
+function decodeToolResult(name, res) {
   if (res.error) throw new Error(`rpc error: ${JSON.stringify(res.error)}`);
-  const text = res.result.content?.[0]?.text ?? '';
+  const text = res.result?.content?.[0]?.text ?? '';
   let payload;
   try { payload = JSON.parse(text); } catch { payload = { raw: text }; }
-  return { isError: Boolean(res.result.isError), payload, text };
+  const isError = Boolean(res.result?.isError);
+  if (!isError && (name === 'delegate_task' || name === 'resume_task') && payload.task_id) {
+    createdTaskIds.add(payload.task_id);
+  }
+  return { isError, payload, text };
+}
+
+async function tool(name, args = {}) {
+  return decodeToolResult(name, await rpc('tools/call', { name, arguments: args }));
 }
 
 let pass = 0, fail = 0;
@@ -146,11 +157,7 @@ function connectBridge(extraEnv = {}) {
     });
   };
   const callTool = async (name, args = {}) => {
-    const res = await rpc('tools/call', { name, arguments: args });
-    const text = res.result?.content?.[0]?.text ?? '';
-    let payload;
-    try { payload = JSON.parse(text); } catch { payload = { raw: text }; }
-    return { isError: Boolean(res.result?.isError), payload, text };
+    return decodeToolResult(name, await rpc('tools/call', { name, arguments: args }));
   };
   return {
     rpc,
@@ -266,6 +273,8 @@ try {
   check(codexResult.payload.result.includes('MOCK-CODEX-FRESH'), 'codex answer parsed', codexResult.payload.result);
   check(codexResult.payload.result.includes('refactor the parser'), 'prompt reached the CLI');
   check(!codexResult.payload.result.includes('turn.completed'), 'only agent message kept, not raw JSON');
+  const codexUsage = normalizeUsage(codexResult.payload.usage);
+  check(codexUsage?.input === 10 && codexUsage.total === 15, 'Codex turn.completed usage is normalized', codexUsage);
 
   const codexResume = await tool('resume_task', { task_id: codexId, prompt: 'now add tests' });
   check(!codexResume.isError, 'resume_task accepted', codexResume.payload);
@@ -329,8 +338,10 @@ try {
   ]) });
   check(verboseResult.text === 'verbose answer' && verboseResult.sessionId === 'claude-verbose-001', 'claude parses verbose JSON event arrays', verboseResult);
 
-  const { args: claudeContinueArgs } = claude.buildResume({ prompt: 'continue', cwd: PROJ });
-  check(claudeContinueArgs.includes('--continue') && !claudeContinueArgs.includes('--resume'), 'claude adapter uses --continue without a session ID', claudeContinueArgs);
+  const blockResult = claude.parse({ stdout: JSON.stringify({
+    type: 'result', result: [{ text: 'First ' }, { content: 'second' }],
+  }) });
+  check(blockResult.text === 'First second', 'Claude flattens text and content blocks', blockResult);
 
   const claudeFailure = await tool('delegate_task', { agent: 'claude', prompt: 'TRIGGER_CLAUDE_JSON_ERROR', cwd: PROJ });
   check(!claudeFailure.isError, 'claude error scenario launched', claudeFailure.payload);
@@ -362,6 +373,8 @@ try {
   check(kDone.stop_reason === 'end_turn', 'stop reason recorded', kDone.stop_reason);
 
   const kimiResult = await tool('task_result', { task_id: kimiId });
+  const kimiUsage = normalizeUsage(kimiResult.payload.usage);
+  check(kimiUsage?.input === 100 && kimiUsage.total === 120, 'Kimi camelCase ACP usage is normalized', kimiUsage);
   check(kimiResult.payload.result.includes('MOCK-KIMI-ACP-FRESH'), 'answer assembled from agent_message_chunk', kimiResult.payload.result);
   check(kimiResult.payload.result.includes('[perm:allow_always]'), 'permission request auto-approved', kimiResult.payload.result);
   check(kimiResult.payload.result.includes('analyse the repo'), 'prompt reached the ACP server');
@@ -419,6 +432,12 @@ try {
   const openResult = await tool('task_result', { task_id: openTask.payload.task_id });
   check(openResult.payload.result.includes('MOCK-OPENCODE-ACP-FRESH'), 'opencode ACP answer parsed', openResult.payload.result);
   check(openResult.payload.session_id === 'acp_opencode_mock_1', 'opencode ACP session id', openResult.payload.session_id);
+  const openExec = getAgent('opencode').parse({ stdout: [
+    { type: 'text', text: 'flat ' },
+    { type: 'text', text: 'ignored', part: { type: 'text', text: 'nested ' } },
+    { type: 'text', text: 'fallback', part: { type: 'tool' } },
+  ].map((event) => JSON.stringify(event)).join('\n') });
+  check(openExec.text === 'flat nested fallback', 'OpenCode parses flattened and nested text without duplicating it', openExec);
 
   const agyResult = await tool('task_result', { task_id: agyTask.payload.task_id });
   check(agyResult.payload.result.includes('MOCK-AGY-ACP-FRESH'), 'agy ACP answer parsed', agyResult.payload.result);
@@ -431,6 +450,24 @@ try {
   check(dshResult.payload.result.includes('MOCK-DSH-ACP-FRESH'), 'dsh ACP answer parsed', dshResult.payload.result);
   const dshJson = readTaskJson(dshTask.payload.task_id);
   check(JSON.stringify(dshJson.acpArgs) === JSON.stringify(['--profile', 'acp']), 'dsh launches its acp profile', dshJson.acpArgs);
+  const dshUsage = normalizeUsage(dshResult.payload.usage);
+  check(dshUsage?.total === 34006, 'DSH captures the usage_update sent after the turn response', dshUsage);
+
+  const dshResume = await tool('resume_task', { task_id: dshTask.payload.task_id, prompt: 'revisit the changelog' });
+  check(!dshResume.isError, 'DSH ACP resume is accepted', dshResume.payload);
+  const dshFollowup = await tool('task_result', { task_id: dshResume.payload.task_id, wait_ms: 10000 });
+  check(
+    dshFollowup.payload.status === 'succeeded' && dshFollowup.payload.protocol === 'acp' &&
+      dshFollowup.payload.session_id === dDone.session_id && /MOCK-DSH-ACP-FOLLOWUP/i.test(dshFollowup.payload.result),
+    'DSH resumes the captured ACP session', dshFollowup.payload,
+  );
+  const execBridge = connectBridge({ AGENT_BRIDGE_PROTOCOL: 'exec' });
+  try {
+    const rejected = await execBridge.tool('resume_task', { task_id: dshTask.payload.task_id, prompt: 'revisit the changelog' });
+    check(rejected.isError && /requires ACP to resume/.test(rejected.text), 'DSH rejects a resume forced onto exec', rejected.payload);
+  } finally {
+    execBridge.close();
+  }
 
   console.log('\n[7] ACP handshake failure falls back to exec');
   fs.mkdirSync(ACP_FAIL, { recursive: true });
@@ -516,14 +553,24 @@ try {
   check(missingLog.isError === true && /no such task: t_nope/.test(missingLog.text), 'task_log reports a missing task', missingLog.text);
   const unknownMethod = await rpc('resources/list', {});
   check(unknownMethod.error?.code === -32601, 'unknown method -> -32601', unknownMethod.error);
+  for (const name of ['nope', 'toString']) {
+    const unknownTool = await rpc('tools/call', { name });
+    check(unknownTool.error?.code === -32602 && unknownTool.error.message === `unknown tool: ${name}`,
+      `unknown tool ${name} -> -32602`, unknownTool.error);
+  }
 
   console.log('\n[10] listing and logs');
   const statuses = await tool('task_status', {});
-  check(statuses.payload.count === 15, `task list contains all 15 delegated and resumed tasks (${statuses.payload.count})`);
+  const listedIds = new Set(statuses.payload.tasks.map((task) => task.task_id));
+  check(
+    statuses.payload.count === Math.min(createdTaskIds.size, 20) &&
+      listedIds.size === statuses.payload.count && [...listedIds].every((id) => createdTaskIds.has(id)),
+    'task list contains the delegated and resumed tasks up to its limit', statuses.payload,
+  );
   const log = await tool('task_log', { task_id: codexId, stream: 'stderr', tail_lines: 10 });
   check(log.payload.text.includes('codex progress noise'), 'stderr log readable', log.payload.text);
   const artifacts = fs.readdirSync(path.join(ROOT, 'state/tasks', codexId));
-  check(artifacts.includes('result.md') && artifacts.includes('stdout.log') && artifacts.includes('done'), 'task dir has artifacts', artifacts);
+  check(artifacts.includes('result.md') && artifacts.includes('stdout.log'), 'task dir has result and stdout artifacts', artifacts);
 
   console.log('\n[11] usage_report aggregation over seeded history');
   // Seed deterministic history straight into the task store: one 3-day-old
@@ -558,25 +605,50 @@ try {
     agent: 'antigravity', usage: { sessionUpdate: 'usage_update', used: 34006, size: 1048576 },
   });
 
+  const mockTasks = [...createdTaskIds].map(readTaskJson);
+  const tasksFor = (agent) => mockTasks.filter((task) => task.agent === agent);
+  const usageFor = (agent) => tasksFor(agent).map((task) => normalizeUsage(task.usage)).filter(Boolean);
+  const tokensFor = (agent, key) => usageFor(agent).reduce((sum, usage) => sum + (usage[key] ?? 0), 0);
+
   const rep = await tool('usage_report', {});
   check(!rep.isError, 'usage_report responds', rep.text);
   check(rep.payload.window?.days === 7 && rep.payload.window?.granularity === 'day', 'default window is 7 days / day buckets', rep.payload.window);
-  check(rep.payload.totals?.tasks === 18, `totals cover 15 mock and 3 in-window seeded tasks (${rep.payload.totals?.tasks})`);
+  check(rep.payload.totals?.tasks === mockTasks.length + 3, 'totals cover mock and in-window seeded tasks', rep.payload.totals);
   const codexRep = rep.payload.agents.find((a) => a.agent === 'codex');
-  check(codexRep?.tasks === 5, `codex aggregates all 5 in-window tasks (${codexRep?.tasks})`, codexRep);
-  check(codexRep?.usage?.input === 1420 && codexRep?.usage?.total === 2030, 'codex usage sums normalize snake_case turn.completed shapes', codexRep?.usage);
+  check(codexRep?.tasks === tasksFor('codex').length + 2, 'codex aggregates its in-window tasks', codexRep);
+  check(
+    codexRep?.usage?.input === tokensFor('codex', 'input') + 1400 &&
+      codexRep.usage.total === tokensFor('codex', 'total') + 2000,
+    'codex usage totals include both seeded token shapes', codexRep?.usage,
+  );
   const midBucket = codexRep?.buckets?.find((b) => b.bucket === dayKey(3));
   check(midBucket?.usage?.input === 1000, '3-day-old task lands in its own day bucket', codexRep?.buckets);
   const kimiRep = rep.payload.agents.find((a) => a.agent === 'kimi');
-  check(kimiRep?.tasks === 5, `kimi counts only its 5 in-window tasks (${kimiRep?.tasks})`, kimiRep);
-  check(kimiRep?.usage?.input === 200 && kimiRep?.usage?.total === 240, 'kimi usage sums the camelCase ACP usage_update', kimiRep?.usage);
-  check(kimiRep?.tasks_missing_usage === 3, 'tasks without usage are counted, not silently summed', kimiRep);
+  check(kimiRep?.tasks === tasksFor('kimi').length, 'kimi counts only its in-window tasks', kimiRep);
+  check(kimiRep?.usage?.input === tokensFor('kimi', 'input') && kimiRep?.usage?.total === tokensFor('kimi', 'total'),
+    'kimi usage sums the camelCase ACP usage_update', kimiRep?.usage);
+  check(kimiRep?.tasks_missing_usage === tasksFor('kimi').length - usageFor('kimi').length,
+    'kimi counts tasks without usage separately', kimiRep);
   const agyRep = rep.payload.agents.find((a) => a.agent === 'antigravity');
-  check(agyRep?.usage?.total === 120 + 34006, 'context-window usage (used/size) falls back to total', agyRep?.usage);
+  check(agyRep?.usage?.total === tokensFor('antigravity', 'total') + 34006, 'context-window usage (used/size) falls back to total', agyRep?.usage);
   const claudeRep = rep.payload.agents.find((a) => a.agent === 'claude');
-  check(claudeRep?.tasks === 3 && claudeRep.succeeded === 2 && claudeRep.failed === 1, 'usage_report counts successes and the exit-zero failure for claude', claudeRep);
-  check(claudeRep?.usage?.input === 240 && claudeRep.usage.output === 90 && claudeRep.usage.total === 330, 'claude usage sums both successful turns', claudeRep?.usage);
-  check(claudeRep?.usage_tasks === 3 && claudeRep.tasks_missing_usage === 0, 'zero token usage counts as reported usage', claudeRep);
+  const claudeRuns = tasksFor('claude');
+  check(
+    claudeRep?.tasks === claudeRuns.length &&
+      claudeRep.succeeded === claudeRuns.filter((task) => task.status === 'succeeded').length &&
+      claudeRep.failed === claudeRuns.filter((task) => ['failed', 'timeout', 'interrupted'].includes(task.status)).length,
+    'usage_report counts successes and failures for claude', claudeRep,
+  );
+  check(
+    claudeRep?.usage?.input === tokensFor('claude', 'input') && claudeRep.usage.output === tokensFor('claude', 'output') &&
+      claudeRep.usage.total === tokensFor('claude', 'total'),
+    'claude usage sums the successful turns', claudeRep?.usage,
+  );
+  check(
+    normalizeUsage(claudeFailedResult.usage)?.total === 0 &&
+      claudeRep?.usage_tasks === usageFor('claude').length && claudeRep.tasks_missing_usage === claudeRuns.length - usageFor('claude').length,
+    'zero token usage counts as reported usage', claudeRep,
+  );
   check(rep.payload.notes?.some((n) => n.includes('no usage data')), 'missing-usage note present', rep.payload.notes);
 
   const rep2 = await tool('usage_report', { days: 2 });
@@ -584,8 +656,8 @@ try {
 
   const rep3 = await tool('usage_report', { days: 30, granularity: 'week' });
   const kimiWide = rep3.payload.agents.find((a) => a.agent === 'kimi');
-  check(kimiWide?.tasks === 6, 'days:30 brings the old task back', kimiWide);
-  check(kimiWide?.usage?.total === 940, 'total-only usage shape (totalTokens) normalized and summed', kimiWide?.usage);
+  check(kimiWide?.tasks === kimiRep?.tasks + 1, 'days:30 brings the old task back', kimiWide);
+  check(kimiWide?.usage?.total === kimiRep?.usage?.total + 700, 'total-only usage shape (totalTokens) normalized and summed', kimiWide?.usage);
   check(
     (rep3.payload.agents ?? []).every((a) => a.buckets.every((b) => /^\d{4}-W\d{2}$/.test(b.bucket))),
     'week granularity buckets use ISO week labels',
@@ -595,7 +667,7 @@ try {
   const repDsh = await tool('usage_report', { agent: 'dsh' });
   check(repDsh.payload.agents?.length === 1, 'agent filter narrows the report', repDsh.payload.agents);
   check(
-    repDsh.payload.agents[0]?.usage?.total === 34006,
+    repDsh.payload.agents[0]?.usage?.total === tokensFor('dsh', 'total'),
     'usage_update sent after the turn response is still captured (late-usage fallback)',
     repDsh.payload.agents[0]?.usage,
   );
@@ -604,8 +676,12 @@ try {
 
   const agentsQuota = await tool('list_agents', {});
   const codexQuota = agentsQuota.payload.agents.find((a) => a.agent === 'codex');
-  check(codexQuota?.quota_hint?.tasks === 5 && codexQuota?.quota_hint?.usage?.total === 2030, 'list_agents carries the 7-day quota hint', codexQuota?.quota_hint);
+  check(codexQuota?.quota_hint?.tasks === codexRep?.tasks && codexQuota?.quota_hint?.usage?.total === codexRep?.usage?.total,
+    'list_agents carries the 7-day quota hint', codexQuota?.quota_hint);
   check(typeof codexQuota?.quota_hint?.failure_rate === 'number', 'quota hint exposes failure rate', codexQuota?.quota_hint);
+  const shortQuota = quotaHints({ days: 2 }).codex;
+  check(shortQuota?.tasks === codexRep?.tasks - 1 && / in 2d\b/.test(shortQuota?.hint ?? ''),
+    'quota hint displays the requested window', shortQuota);
 
   console.log('\n[12] task-store window filtering (timestamped ids) and result preview tail');
   const stampFor = (ms) => new Date(ms).toISOString().replace(/[-:T]/g, '').slice(0, 14);
@@ -622,13 +698,14 @@ try {
 
   const repWindow = await tool('usage_report', {});
   const dshWindow = repWindow.payload.agents.find((a) => a.agent === 'dsh');
-  check(dshWindow?.usage?.total === 34006, '30-day-old stamped task is not read for the 7-day report', dshWindow?.usage);
+  check(dshWindow?.usage?.total === tokensFor('dsh', 'total'), '30-day-old stamped task is not read for the 7-day report', dshWindow?.usage);
   const kimiWindow = repWindow.payload.agents.find((a) => a.agent === 'kimi');
-  check(kimiWindow?.tasks === 6, 'legacy id without a timestamp is still aggregated', kimiWindow?.tasks);
+  check(kimiWindow?.tasks === kimiRep?.tasks + 1 && kimiWindow?.usage?.total === kimiRep?.usage?.total + 11,
+    'legacy id without a timestamp is still aggregated', kimiWindow);
 
   const repWide = await tool('usage_report', { days: 60 });
   const dshWide = repWide.payload.agents.find((a) => a.agent === 'dsh');
-  check(dshWide?.usage?.total === 34006 + 999999, 'a 60-day window reads the old stamped task again', dshWide?.usage);
+  check(dshWide?.usage?.total === dshWindow?.usage?.total + 999999, 'a 60-day window reads the old stamped task again', dshWide?.usage);
 
   const previewHead = 'HEAD-OF-ANSWER-MARKER';
   const previewTail = 'TAIL-OF-ANSWER-MARKER';
@@ -668,7 +745,7 @@ try {
     check(pathDone.status === 'succeeded', `task succeeded with the inherited PATH (${pathDone.status})`, pathDone);
     const shellCalls = fs.readFileSync(shellLog, 'utf8').trim().split('\n').filter(Boolean);
     check(shellCalls.length === 1, `runner does not spawn its own login shell (${shellCalls.length} call(s))`, shellCalls);
-    check(shellCalls[0]?.startsWith('-lc '), 'PATH resolver uses login non-interactive (-lc), not -ilc', shellCalls[0]);
+    check(shellCalls[0]?.startsWith('-ilc '), 'PATH resolver reads interactive login-shell settings such as .zshrc', shellCalls[0]);
   } finally {
     pathBridge.close();
   }
@@ -693,8 +770,8 @@ try {
   try { parsedA = JSON.parse(docA.stdout); } catch {}
   try { parsedB = JSON.parse(docB.stdout); } catch {}
   check(
-    parsedA?.ok === true && Array.isArray(parsedA.results) && Array.isArray(parsedA.notes),
-    'doctor --json keeps its shape',
+    parsedA?.ok === true && Array.isArray(parsedA.results) && !Object.hasOwn(parsedA, 'notes'),
+    'doctor --json returns its verdict and probe results without an empty notes field',
     docA.stdout?.slice(0, 400),
   );
   check(

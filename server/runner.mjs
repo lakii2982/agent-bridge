@@ -197,19 +197,10 @@ function finish({ code = null, signal = null, error = null, result = null } = {}
     stopReason,
     usage,
     finishedAt: new Date().toISOString(),
-    // task.startedAt is not visible here (the object was read before this
-    // runner wrote it), so the clock start is captured in startedAtMs below.
     durationMs: Math.max(0, Date.now() - startedAtMs),
-    resultChars: text.length,
     error: failureNote,
     stderrTail: stderrTail || null,
   });
-
-  try {
-    fs.writeFileSync(paths.done, `${status}\n`, { mode: 0o600 });
-  } catch {
-    // ignore
-  }
 
   process.exit(0);
 }
@@ -236,7 +227,7 @@ process.on('SIGTERM', beginCancel);
 process.on('SIGINT', beginCancel);
 
 const startedAtMs = Date.now();
-updateTask(id, { runnerPid: process.pid, startedAt: new Date(startedAtMs).toISOString() });
+updateTask(id, { runnerPid: process.pid });
 
 if (Number(task.timeoutMs) > 0) {
   timer = setTimeout(() => {
@@ -266,7 +257,6 @@ async function runAcp() {
       mode: agent.acp?.mode ?? null,
       onSpawn: (client) => {
         acpClient = client;
-        updateTask(id, { childPid: client.pid ?? null });
       },
       // Persist the session id the moment the server assigns it: even if the
       // run is killed mid-prompt, resume_task can still continue the session.
@@ -315,8 +305,6 @@ function runExec() {
     finish({ error: `failed to start ${task.binPath}: ${spawnError.message}` });
     return;
   }
-
-  updateTask(id, { childPid: child.pid ?? null });
 
   child.on('error', (spawnError) => {
     finish({ error: `failed to start ${task.binPath}: ${spawnError.message}` });

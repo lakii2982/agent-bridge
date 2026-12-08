@@ -20,23 +20,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-/** Flatten an ACP/Kimi-style content value (string | block[]) into text. */
-function textOf(content) {
-  if (content == null) return '';
-  if (typeof content === 'string') return content;
-  if (Array.isArray(content)) {
-    return content
-      .map((block) => {
-        if (typeof block === 'string') return block;
-        if (block && typeof block === 'object') return block.text ?? block.content ?? '';
-        return '';
-      })
-      .filter(Boolean)
-      .join('');
-  }
-  if (typeof content === 'object') return content.text ?? '';
-  return String(content);
-}
+import { textOf } from './lib/acp.mjs';
 
 function tryJson(line) {
   const trimmed = line.trim();
@@ -159,8 +143,7 @@ export const AGENTS = {
     },
 
     buildResume(ctx) {
-      const args = ctx.sessionId ? ['--resume', ctx.sessionId] : ['--continue'];
-      args.push('-p', ctx.prompt, '--output-format', 'json', '--dangerously-skip-permissions');
+      const args = ['--resume', ctx.sessionId, '-p', ctx.prompt, '--output-format', 'json', '--dangerously-skip-permissions'];
       if (ctx.model) args.push('--model', ctx.model);
       if (ctx.agentName) args.push('--agent', ctx.agentName);
       if (ctx.extraArgs?.length) args.push(...ctx.extraArgs);
@@ -315,17 +298,7 @@ export const AGENTS = {
     },
 
     buildResume(ctx) {
-      if (ctx.sessionId) {
-        const args = ['--conversation', ctx.sessionId, '-p', ctx.prompt, '--output-format', 'json'];
-        args.push('--dangerously-skip-permissions');
-        if (ctx.model) args.push('--model', ctx.model);
-        if (ctx.agentName) args.push('--agent', ctx.agentName);
-        if (ctx.extraArgs?.length) args.push(...ctx.extraArgs);
-        return { args };
-      }
-      // No conversation id recorded (e.g. the previous run died before parsing):
-      // `--continue` resumes the most recent conversation in this directory.
-      const args = ['--continue', '-p', ctx.prompt, '--output-format', 'json', '--dangerously-skip-permissions'];
+      const args = ['--conversation', ctx.sessionId, '-p', ctx.prompt, '--output-format', 'json', '--dangerously-skip-permissions'];
       if (ctx.model) args.push('--model', ctx.model);
       if (ctx.agentName) args.push('--agent', ctx.agentName);
       if (ctx.extraArgs?.length) args.push(...ctx.extraArgs);
@@ -408,7 +381,7 @@ export const AGENTS = {
       'ACP: the bridge auto-approves session/request_permission (allow-once/always offered with diffs).',
     quirks:
       'ACP session/new returns a long provider/model configOption list; subagent sessions report through _meta "opencode/child-session-updates" and arrive as nested session/update notifications.',
-    helpProbes: [{ args: ['run', '--help'], expect: ['--auto', '--format', '--session', '--continue'] }],
+    helpProbes: [{ args: ['run', '--help'], expect: ['--auto', '--format', '--session'] }],
 
     // Exec fallback (used only if the ACP handshake fails).
     buildRun(ctx) {
@@ -420,9 +393,7 @@ export const AGENTS = {
     },
 
     buildResume(ctx) {
-      const args = ['run', ctx.prompt, '--auto', '--format', 'json'];
-      if (ctx.sessionId) args.push('--session', ctx.sessionId);
-      else args.push('--continue');
+      const args = ['run', ctx.prompt, '--auto', '--format', 'json', '--session', ctx.sessionId];
       if (ctx.model) args.push('-m', ctx.model);
       if (ctx.agentName) args.push('--agent', ctx.agentName);
       if (ctx.extraArgs?.length) args.push(...ctx.extraArgs);
@@ -445,9 +416,11 @@ export const AGENTS = {
         }
         // Text parts arrive either flattened or nested under `part`.
         const part = event.part ?? event;
-        const isText = part.type === 'text' || (part.type == null && typeof part.text === 'string');
-        if (isText && typeof part.text === 'string') chunks.push(part.text);
-        else if (event.type === 'text' && typeof event.text === 'string') chunks.push(event.text);
+        const isText = part.type === 'text' || part.type == null;
+        const text = isText && typeof part.text === 'string'
+          ? part.text
+          : event.type === 'text' ? event.text : null;
+        if (typeof text === 'string') chunks.push(text);
       }
       const text = sawJson ? chunks.join('') : String(stdout).trim();
       return { text, sessionId };
@@ -486,14 +459,6 @@ export const AGENTS = {
     // Exec fallback (used only if the ACP handshake fails): `dsh headless`
     // answers one task and exits.
     buildRun(ctx) {
-      const args = ['headless'];
-      if (ctx.extraArgs?.length) args.push(...ctx.extraArgs);
-      args.push(ctx.prompt);
-      return { args };
-    },
-
-    buildResume(ctx) {
-      // headless has no documented resume; continue over ACP or delegate fresh.
       const args = ['headless'];
       if (ctx.extraArgs?.length) args.push(...ctx.extraArgs);
       args.push(ctx.prompt);

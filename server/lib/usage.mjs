@@ -164,8 +164,6 @@ export function aggregateUsage({ days = 7, granularity = 'day', agent = null, no
   const bucketKey = granularity === 'week' ? isoWeekKey : localDayKey;
 
   const byAgent = new Map();
-  let totalTasks = 0;
-  const totalByStatus = {};
 
   // The id encodes the UTC creation time, so tasks older than the window can be
   // skipped without reading task.json (which carries the full prompt). Keep a
@@ -218,9 +216,6 @@ export function aggregateUsage({ days = 7, granularity = 'day', agent = null, no
       bucket.duration_ms += task.durationMs;
     }
     if (usage) addUsage(bucket.usage, usage);
-
-    totalTasks += 1;
-    totalByStatus[status] = (totalByStatus[status] ?? 0) + 1;
   }
 
   const agents = [...byAgent.values()].map(finalizeAgent)
@@ -272,9 +267,8 @@ function fmtTokens(n) {
 }
 
 /** One short human-readable line per agent; always present when it has tasks. */
-function hintLine({ tasks, terminal, failed, failure_rate, usage }) {
-  if (!tasks) return 'no tasks in the last 7 days';
-  const parts = [`${tasks} task${tasks === 1 ? '' : 's'} in 7d`];
+function hintLine({ days, tasks, terminal, failure_rate, usage }) {
+  const parts = [`${tasks} task${tasks === 1 ? '' : 's'} in ${days}d`];
   if (terminal > 0) parts.push(`${Math.round((failure_rate ?? 0) * 100)}% failed`);
   const total = usage?.total ?? 0;
   if (total > 0) parts.push(`${fmtTokens(total)} tokens`);
@@ -299,9 +293,9 @@ export function quotaHints({ days = 7, now = Date.now() } = {}) {
       failure_rate: entry.failure_rate,
       usage: Object.keys(entry.usage).length ? entry.usage : null,
       hint: hintLine({
+        days,
         tasks: entry.tasks,
         terminal: entry.terminal,
-        failed: entry.failed,
         failure_rate: entry.failure_rate ?? 0,
         usage: entry.usage,
       }),

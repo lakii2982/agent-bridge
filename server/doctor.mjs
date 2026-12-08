@@ -48,7 +48,6 @@ const VENDOR_HOSTS = [
 ];
 
 const results = [];
-const notes = [];
 
 /** Remaining time for a probe, clamped so a passed deadline fails fast. */
 function probeTimeout(limit) {
@@ -139,7 +138,7 @@ function parseVersion(text) {
   return line ? line.trim().slice(0, 120) : null;
 }
 
-async function checkRuntime() {
+function checkRuntime() {
   record('ok', 'runtime', `node ${process.version} on ${process.platform}/${process.arch}`, `home ${os.homedir()}`);
   const entries = hostPath().split(':').filter(Boolean);
   const hasHomebrew = entries.includes('/opt/homebrew/bin');
@@ -441,7 +440,7 @@ async function main() {
   if (!asJson) {
     console.log('\nagent-bridge doctor\n===================');
   }
-  await checkRuntime();
+  checkRuntime();
   // Independent areas overlap: agent/help probes, proxy health and the bridge
   // boot check do not depend on each other.
   const [available] = await Promise.all([checkAgents(), checkProxy(), checkBridgeBoots()]);
@@ -455,7 +454,7 @@ async function main() {
   const warnings = results.filter((r) => r.status === 'warn');
 
   if (asJson) {
-    console.log(JSON.stringify({ ok: failures.length === 0, results, notes }, null, 2));
+    console.log(JSON.stringify({ ok: failures.length === 0, results }, null, 2));
   } else {
     console.log(`\n${results.filter((r) => r.status === 'ok').length} ok, ${warnings.length} warning(s), ${failures.length} failure(s)`);
     if (failures.length) {

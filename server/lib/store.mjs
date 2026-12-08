@@ -1,9 +1,9 @@
 // Task persistence.
 //
 // Every delegated job is a directory under ~/.agent-bridge/tasks/<id>/
-// holding task.json (state), stdout.log, stderr.log, result.md and — once
-// finished — a `done` marker. Writes go through a temp file + rename so a
-// reader never sees a half-written task.json.
+// holding task.json (state), stdout.log, stderr.log, and result.md. State
+// writes go through a temp file + rename so a reader never sees a half-written
+// task.json.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -22,7 +22,7 @@ export function ensureDirs() {
   }
 }
 
-export function taskDir(id) {
+function taskDir(id) {
   if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error(`Invalid task id: ${id}`);
   return path.join(TASKS_DIR, id);
 }
@@ -35,7 +35,6 @@ export function taskPaths(id) {
     stdout: path.join(dir, 'stdout.log'),
     stderr: path.join(dir, 'stderr.log'),
     result: path.join(dir, 'result.md'),
-    done: path.join(dir, 'done'),
   };
 }
 
@@ -48,10 +47,6 @@ export function writeJsonAtomic(file, value) {
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
   fs.renameSync(tmp, file);
-}
-
-export function writeJsonAtomicSync(file, value) {
-  writeJsonAtomic(file, value);
 }
 
 // ---------------------------------------------------------------------------
@@ -94,12 +89,13 @@ export function readTask(id) {
 // final state) write the same task.json from different processes. Without a
 // lock their read-modify-write cycles clobber each other: a cancel can be
 // overwritten by a finish, or a captured sessionId can be lost.
-const LOCK_STALE_MS = 5000;
+// Critical sections only read and replace task.json. Reclaim a crashed
+// holder's lock after 2s and cap the bridge's synchronous wait at 3s.
+const LOCK_STALE_MS = 2000;
 const LOCK_RETRY_MS = 5;
-const LOCK_WAIT_MS = 15000;
+const LOCK_WAIT_MS = 3000;
 
-// Synchronous sleep so updateTask() can stay sync on the main thread; Node
-// permits Atomics.wait here (unlike browsers). Critical sections are tiny.
+// Node permits Atomics.wait on the main thread, so updateTask() can stay sync.
 function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
@@ -118,6 +114,9 @@ export function withTaskLock(id, fn) {
       fd = fs.openSync(lock, 'wx', 0o600);
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
+      if (Date.now() >= deadline) {
+        throw new Error(`timed out waiting for task lock: ${lock}`);
+      }
       let stale = false;
       try {
         stale = Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS;
@@ -128,12 +127,8 @@ export function withTaskLock(id, fn) {
         try {
           fs.unlinkSync(lock);
         } catch {
-          // Someone else broke it first.
+          // The lock disappeared or could not be removed; keep retrying.
         }
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        throw new Error(`timed out waiting for task lock: ${lock}`);
       }
       sleepSync(LOCK_RETRY_MS);
     }
@@ -227,8 +222,4 @@ export function readTextFile(file, { maxBytes = 200000 } = {}) {
   } catch {
     return '';
   }
-}
-
-export function isRunning(task) {
-  return task?.status === 'running';
 }

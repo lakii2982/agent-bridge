@@ -33,11 +33,12 @@ export class AcpError extends Error {
   }
 }
 
-function textOf(content) {
+/** Flatten ACP or exec message content into text. */
+export function textOf(content) {
   if (content == null) return '';
   if (typeof content === 'string') return content;
-  if (Array.isArray(content)) return content.map(textOf).filter(Boolean).join('');
-  if (typeof content === 'object') return content.text ?? '';
+  if (Array.isArray(content)) return content.map(textOf).join('');
+  if (typeof content === 'object') return textOf(content.text ?? content.content);
   return String(content);
 }
 

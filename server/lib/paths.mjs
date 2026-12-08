@@ -67,9 +67,9 @@ export function hostPath() {
   let resolved = basePath();
   const shell = process.env.SHELL || '/bin/zsh';
   try {
-    // -l so login profiles apply; non-interactive so rc side effects (prompts,
-    // aliases, slow plugins) do not run just to read PATH.
-    const out = execFileSync(shell, ['-lc', 'printf "%s" "$PATH"'], {
+    // -l loads login profiles, and -i is intentional: zsh only reads .zshrc
+    // in interactive shells, and macOS users often set PATH there.
+    const out = execFileSync(shell, ['-ilc', 'printf "%s" "$PATH"'], {
       timeout: 6000,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -87,10 +87,6 @@ export function hostPath() {
   }
   cachedPath = resolved;
   return resolved;
-}
-
-export function resetPathCache() {
-  cachedPath = null;
 }
 
 /**

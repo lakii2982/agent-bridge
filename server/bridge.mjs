@@ -23,7 +23,6 @@ import {
   readTask,
   readTextFile,
   tailFile,
-  taskDir,
   taskPaths,
   updateTask,
   withTaskLock,
@@ -235,7 +234,7 @@ async function toolListAgents(args = {}) {
           url: redactProxyText(info.url),
           socks: redactProxyText(info.socks ?? null),
           detail: redactProxyText(info.detail),
-          no_proxy: proxyInfo().env?.NO_PROXY ?? null,
+          no_proxy: info.env.NO_PROXY ?? null,
         };
       })(),
     },
@@ -265,6 +264,17 @@ function createTask({
   const agent = getAgent(agentId);
   if (!prompt || !String(prompt).trim()) throw new Error('prompt must be a non-empty string');
 
+  // AGENT_BRIDGE_PROTOCOL=exec forces the headless path for ACP regressions.
+  const protocol =
+    process.env.AGENT_BRIDGE_PROTOCOL === 'exec' ? 'exec' : agent.protocol ?? 'exec';
+  if (mode === 'resume') {
+    if (!agent.resume) throw new Error(`${agent.label} cannot resume a session. ${agent.quirks}`);
+    if (!sessionId) throw new Error('resume requires a session id from a previous task');
+    if (protocol === 'exec' && !agent.buildResume) {
+      throw new Error(`${agent.label} requires ACP to resume a session`);
+    }
+  }
+
   const binPath = which(agent.bin);
   if (!binPath) {
     throw new Error(
@@ -292,11 +302,6 @@ function createTask({
     fs.mkdirSync(workCwd, { recursive: true, mode: 0o700 });
   }
 
-  // ACP is the default wire for agents that speak it; AGENT_BRIDGE_PROTOCOL=exec
-  // forces the one-shot headless path (escape hatch for ACP regressions).
-  const protocol =
-    process.env.AGENT_BRIDGE_PROTOCOL === 'exec' ? 'exec' : agent.protocol ?? 'exec';
-
   // Only the codex adapter consumes ctx.inGitRepo (to add
   // --skip-git-repo-check); probing git for every other agent is wasted work.
   const inGitRepo = agentId === 'codex' ? isGitRepo(workCwd) : false;
@@ -312,16 +317,9 @@ function createTask({
     sessionId,
   };
 
-  let built;
-  if (mode === 'resume') {
-    if (!agent.resume) throw new Error(`${agent.label} cannot resume a session. ${agent.quirks}`);
-    if (!sessionId) throw new Error('resume requires a session id from a previous task');
-    built = agent.buildResume(ctx);
-  } else {
-    built = agent.buildRun(ctx);
-  }
-  // ACP agents also keep their exec args in task.json: the runner falls back
-  // to them when a fresh ACP handshake fails. acpArgs is the ACP server launch line.
+  // ACP resumes pass the session id separately. Only fresh ACP tasks can
+  // fall back to the stored exec command.
+  const built = mode === 'resume' && protocol === 'exec' ? agent.buildResume(ctx) : agent.buildRun(ctx);
   const acpArgs =
     protocol === 'acp' && agent.acp
       ? buildAcpLaunch(agent, { agentName: ctx.agentName, extraArgs: ctx.extraArgs })
@@ -455,21 +453,17 @@ async function toolResult(args = {}) {
   const waitMs = Math.min(Math.max(Number(args.wait_ms) || 0, 0), 120000);
   const deadline = Date.now() + waitMs;
 
-  let task = readTaskOrThrow(args.task_id);
-  task = liveStatus(task);
-
-  while (
-    waitMs > 0 &&
-    (task.status === 'running' || task.status === 'starting') &&
-    Date.now() < deadline
-  ) {
+  let task = liveStatus(readTaskOrThrow(args.task_id));
+  let running;
+  for (;;) {
+    running = task.status === 'running' || task.status === 'starting';
+    if (!running || waitMs === 0 || Date.now() >= deadline) break;
     await sleep(Math.min(1000, Math.max(250, deadline - Date.now())));
     const stored = readTask(args.task_id);
     if (!stored) throw new Error(`no such task: ${args.task_id}`);
     task = liveStatus(stored);
   }
 
-  const running = task.status === 'running' || task.status === 'starting';
   const paths = taskPaths(task.id);
   let text = '';
   if (!running) {
@@ -770,15 +764,6 @@ function replyError(id, code, message) {
   send({ jsonrpc: '2.0', id, error: { code, message } });
 }
 
-async function callTool(name, args) {
-  const handler = HANDLERS[name];
-  if (!handler) throw new Error(`unknown tool: ${name}`);
-  const payload = await handler(args ?? {});
-  return {
-    content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
-  };
-}
-
 async function handle(message) {
   const { id, method, params } = message;
   const isNotification = id === undefined || id === null;
@@ -809,12 +794,14 @@ async function handle(message) {
 
       case 'tools/call': {
         const name = params?.name;
-        if (!HANDLERS[name]) {
+        if (!Object.hasOwn(HANDLERS, name)) {
           return replyError(id, -32602, `unknown tool: ${name}`);
         }
         try {
-          const result = await callTool(name, params?.arguments);
-          return reply(id, result);
+          const payload = await HANDLERS[name](params?.arguments ?? {});
+          return reply(id, {
+            content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+          });
         } catch (error) {
           // Tool-level failures are reported in-band so the model can react.
           return reply(id, {
