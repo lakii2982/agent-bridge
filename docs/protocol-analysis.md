@@ -66,7 +66,7 @@ ACP（Agent Client Protocol）是 Zed 发起、JetBrains 共同维护的开放�
 
 - 本机 codex-cli 0.172.0 没有任何 ACP 入口（`codex --help` / `codex exec --help` 均无）。
 - OpenAI 官方的 programmatic 接入就是现在的用法：`codex exec` + `--json`（JSONL 事件流：thread.started / item.* / turn.completed），文档见 [non-interactive (exec)](https://developers.openai.com/codex/noninteractive)。
--  ecosystem 共识也是「适配器补 ACP」：Zed 维护的 `zed-industries/codex-acp` 已标记 legacy，现由 [`agentclientprotocol/codex-acp`](https://github.com/zed-industries/codex-acp)（npm `@agentclientprotocol/codex-acp`）接续，构建在 Codex App Server 之上，Zed 出厂内置、ACP Registry 可装。
+-  ecosystem 共识也是「适配器补 ACP」：Zed 维护的 `zed-industries/codex-acp` 已标记 legacy，现由 [`agentclientprotocol/codex-acp`](https://github.com/agentclientprotocol/codex-acp)（npm `@agentclientprotocol/codex-acp`）接续，构建在 Codex App Server 之上，Zed 出厂内置、ACP Registry 可装。
 - 建议：**维持 `codex exec --json` 不动**（官方、零依赖、当前已稳定）；把「接 codex-acp 适配器」列为可选项，等它有明确收益（比如统一权限/续聊语义）再评估。第三方适配器会引入版本耦合（参考 zed#63999 这类 registry/适配器版本错配问题），不值得为统一而统一。
 
 ## 对 agent-bridge 的改造建议

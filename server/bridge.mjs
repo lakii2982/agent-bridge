@@ -692,7 +692,7 @@ const TOOLS = [
   {
     name: 'resume_task',
     description:
-      `Continue a finished task in the same agent session with a follow-up prompt. Creates a NEW task id linked to the same CLI session. Supported by every bundled agent (${AGENT_IDS.join(', ')}). ACP agents resume over session/load.`,
+      `Continue a finished task in the same agent session with a follow-up prompt. Creates a NEW task id linked to the same CLI session. Supported by every bundled agent (${AGENT_IDS.join(', ')}): ACP agents resume over session/load|session/resume, codex over 'codex exec resume' (with a full-access sandbox override), claude over --resume. ACP handshake failures fall back to exec only for fresh tasks — resume tasks never fall back, and dsh requires ACP to resume a session.`,
     inputSchema: {
       type: 'object',
       properties: {

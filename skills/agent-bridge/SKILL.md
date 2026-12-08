@@ -97,7 +97,9 @@ version:
   its context intact — much cheaper than a fresh delegation that re-reads the
   repo. All six agents support it: the four ACP agents via
   `session/load`/`session/resume`, `codex` via `codex exec resume`, and `claude`
-  via `--resume`.
+  via `--resume`. One caveat: an ACP handshake failure falls back to exec only
+  for **fresh** tasks — resume tasks never fall back, and `dsh` in particular
+  cannot resume without ACP (`dsh headless` has no continue flag).
 - **Review across vendors.** For risky changes, have one vendor implement and
   another review; different model families catch different mistakes.
 
@@ -143,13 +145,20 @@ Do not re-delegate the same work because a job is slow. One `task_result` with a
 generous `wait_ms` plus an occasional `task_log` is cheaper than spawning a
 duplicate.
 
+To abandon a job, use `cancel_task`: the bridge sends the protocol's
+`session/cancel` and gives the ACP server ~2s to settle, then SIGTERMs the
+process group and SIGKILLs it ~2s later if needed. A canceled task ends with
+`status: "canceled"` and `error: "canceled by user"`.
+
 ## Follow-ups
 
 `resume_task {task_id, prompt}` continues the same CLI session — it keeps the
 agent's own context, so the follow-up can be short ("now add tests for the
 change"). It creates a **new** task id pointing at the same session. All six
 agents support it (ACP agents via `session/load` or `session/resume`; `codex`
-via `codex exec resume`; `claude` via `--resume`).
+via `codex exec resume`; `claude` via `--resume`). If the ACP handshake fails,
+a resume task fails outright instead of silently restarting cold in exec —
+exec fallback is fresh-tasks-only, and `dsh` cannot resume without ACP at all.
 
 Resume only works within the same working directory and while the vendor's
 session files still exist. For a different direction, delegate fresh instead.
