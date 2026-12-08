@@ -145,6 +145,13 @@ try {
   check(resumed.status === 'succeeded', 'resumed task succeeded', resumed);
   check(resumedResult.payload.result.includes('MOCK-CODEX-FOLLOWUP'), 'follow-up used resume path', resumedResult.payload.result);
   check(resumedResult.payload.session_id === 'th_mock_abc', 'session id carried across resume');
+  const codexResumeArgs = readTaskJson(codexResume.payload.task_id).args;
+  check(
+    codexResumeArgs.includes('--config') &&
+      codexResumeArgs[codexResumeArgs.indexOf('--config') + 1] === 'sandbox_mode="danger-full-access"',
+    'Codex resume requests full access through the configuration override',
+    codexResumeArgs,
+  );
 
   console.log('\n[4] claude (exec): JSON result, stream-json resume, and CLI error');
   const claudeTask = await tool('delegate_task', {
@@ -247,6 +254,22 @@ try {
   check(!kResumedResult.payload.result.includes('HISTORY-REPLAY-MARKER'), 'history replay is not folded into the answer', kResumedResult.payload.result);
   check(kResumedResult.payload.session_id === 'acp_kimi_mock_1', 'same ACP session continued', kResumedResult.payload.session_id);
 
+  const failedResume = await tool('resume_task', {
+    task_id: kimiId, prompt: 'follow up after a handshake failure', extra_args: ['--handshake-fail'],
+  });
+  check(!failedResume.isError, 'ACP resume failure scenario launched', failedResume.payload);
+  const failedResumeId = failedResume.payload.task_id;
+  const failedResumeDone = await waitDone(failedResumeId);
+  check(failedResumeDone.status === 'failed', 'ACP resume fails when the session cannot be loaded', failedResumeDone);
+  check(
+    /ACP handshake failed while resuming: .*simulated ACP load failure; exec fallback refused/.test(failedResumeDone.error),
+    'ACP resume reports why exec fallback was refused',
+    failedResumeDone.error,
+  );
+  const failedResumeJson = readTaskJson(failedResumeId);
+  check(failedResumeJson.protocol === 'acp' && !Object.hasOwn(failedResumeJson, 'fallbackFrom'),
+    'failed resume stays on ACP with no fallback recorded', failedResumeJson);
+
   console.log('\n[6] opencode + antigravity + dsh over ACP, in parallel');
   const [openTask, agyTask, dshTask] = await Promise.all([
     tool('delegate_task', { agent: 'opencode', prompt: 'fix the failing test', cwd: PROJ }),
@@ -291,6 +314,27 @@ try {
   const fbJson = readTaskJson(fbTask.payload.task_id);
   check(fbJson.protocol === 'exec' && fbJson.fallbackFrom === 'acp', 'task.json records the fallback', { protocol: fbJson.protocol, fallbackFrom: fbJson.fallbackFrom });
 
+  const agy = getAgent('antigravity');
+  const agyError = agy.parse({ stdout: '{"type":"result","status":"ERROR","error_message":"quota exhausted"}' });
+  check(agyError.isError === true && agyError.error.includes('quota exhausted'), 'Antigravity parser flags terminal errors', agyError);
+  check(agyError.text === 'quota exhausted', 'Antigravity parser uses the error text when no answer was streamed', agyError.text);
+  const agyStatusError = agy.parse({ stdout: '{"type":"result","status":"ERROR"}' });
+  check(agyStatusError.isError === true && agyStatusError.text && agyStatusError.error, 'Antigravity handles ERROR without a message', agyStatusError);
+  const agyNestedError = agy.parse({ stdout: '{"type":"result","error":{"message":"provider unavailable"}}' });
+  check(agyNestedError.isError === true && agyNestedError.error === 'provider unavailable', 'Antigravity extracts nested terminal error messages', agyNestedError);
+  const agyStream = agy.parse({ stdout: ['A', ' longer delta', 'A longer delta, then a snapshot', '.']
+    .map((text) => JSON.stringify({ type: 'step_update', text })).join('\n') });
+  check(agyStream.text === 'A longer delta, then a snapshot.', 'Antigravity combines deltas and cumulative step updates', agyStream.text);
+
+  const agyFailure = await tool('delegate_task', { agent: 'antigravity', prompt: 'TRIGGER_AGY_ERROR', cwd: ACP_FAIL });
+  check(!agyFailure.isError, 'Antigravity exec error scenario launched', agyFailure.payload);
+  const agyFailed = await waitDone(agyFailure.payload.task_id);
+  check(agyFailed.status === 'failed' && agyFailed.exit_code === 0 && agyFailed.protocol === 'exec',
+    'Antigravity terminal error fails an exit-zero exec fallback', agyFailed);
+  check(agyFailed.error?.includes('quota exhausted'), 'Antigravity failure explains the CLI error', agyFailed.error);
+  const { payload: agyFailedResult } = await tool('task_result', { task_id: agyFailure.payload.task_id });
+  check(agyFailedResult.result?.trim() === 'quota exhausted', 'Antigravity result contains the quota message only', agyFailedResult.result);
+
   console.log('\n[8] cancel running tasks (exec + ACP)');
   const slow = await tool('delegate_task', { agent: 'codex', prompt: 'long job __SLEEP__', cwd: PROJ });
   await sleep(1200);
@@ -325,12 +369,14 @@ try {
   check(noPrompt.isError === true, 'empty prompt rejected', noPrompt.text);
   const missingTask = await tool('task_status', { task_id: 't_nope' });
   check(missingTask.isError === true, 'unknown task rejected', missingTask.text);
+  const missingLog = await tool('task_log', { task_id: 't_nope' });
+  check(missingLog.isError === true && /no such task: t_nope/.test(missingLog.text), 'task_log reports a missing task', missingLog.text);
   const unknownMethod = await rpc('resources/list', {});
   check(unknownMethod.error?.code === -32601, 'unknown method -> -32601', unknownMethod.error);
 
   console.log('\n[10] listing and logs');
   const statuses = await tool('task_status', {});
-  check(statuses.payload.count === 13, `task list contains all 13 delegated and resumed tasks (${statuses.payload.count})`);
+  check(statuses.payload.count === 15, `task list contains all 15 delegated and resumed tasks (${statuses.payload.count})`);
   const log = await tool('task_log', { task_id: codexId, stream: 'stderr', tail_lines: 10 });
   check(log.payload.text.includes('codex progress noise'), 'stderr log readable', log.payload.text);
   const artifacts = fs.readdirSync(path.join(ROOT, 'state/tasks', codexId));
@@ -372,16 +418,16 @@ try {
   const rep = await tool('usage_report', {});
   check(!rep.isError, 'usage_report responds', rep.text);
   check(rep.payload.window?.days === 7 && rep.payload.window?.granularity === 'day', 'default window is 7 days / day buckets', rep.payload.window);
-  check(rep.payload.totals?.tasks === 16, `totals cover 13 mock and 3 in-window seeded tasks (${rep.payload.totals?.tasks})`);
+  check(rep.payload.totals?.tasks === 18, `totals cover 15 mock and 3 in-window seeded tasks (${rep.payload.totals?.tasks})`);
   const codexRep = rep.payload.agents.find((a) => a.agent === 'codex');
   check(codexRep?.tasks === 5, `codex aggregates all 5 in-window tasks (${codexRep?.tasks})`, codexRep);
   check(codexRep?.usage?.input === 1420 && codexRep?.usage?.total === 2030, 'codex usage sums normalize snake_case turn.completed shapes', codexRep?.usage);
   const midBucket = codexRep?.buckets?.find((b) => b.bucket === dayKey(3));
   check(midBucket?.usage?.input === 1000, '3-day-old task lands in its own day bucket', codexRep?.buckets);
   const kimiRep = rep.payload.agents.find((a) => a.agent === 'kimi');
-  check(kimiRep?.tasks === 4, `kimi counts only its 4 in-window tasks (${kimiRep?.tasks})`, kimiRep);
+  check(kimiRep?.tasks === 5, `kimi counts only its 5 in-window tasks (${kimiRep?.tasks})`, kimiRep);
   check(kimiRep?.usage?.input === 200 && kimiRep?.usage?.total === 240, 'kimi usage sums the camelCase ACP usage_update', kimiRep?.usage);
-  check(kimiRep?.tasks_missing_usage === 2, 'tasks without usage are counted, not silently summed', kimiRep);
+  check(kimiRep?.tasks_missing_usage === 3, 'tasks without usage are counted, not silently summed', kimiRep);
   const agyRep = rep.payload.agents.find((a) => a.agent === 'antigravity');
   check(agyRep?.usage?.total === 120 + 34006, 'context-window usage (used/size) falls back to total', agyRep?.usage);
   const claudeRep = rep.payload.agents.find((a) => a.agent === 'claude');
@@ -395,7 +441,7 @@ try {
 
   const rep3 = await tool('usage_report', { days: 30, granularity: 'week' });
   const kimiWide = rep3.payload.agents.find((a) => a.agent === 'kimi');
-  check(kimiWide?.tasks === 5, 'days:30 brings the old task back', kimiWide);
+  check(kimiWide?.tasks === 6, 'days:30 brings the old task back', kimiWide);
   check(kimiWide?.usage?.total === 940, 'total-only usage shape (totalTokens) normalized and summed', kimiWide?.usage);
   check(
     (rep3.payload.agents ?? []).every((a) => a.buckets.every((b) => /^\d{4}-W\d{2}$/.test(b.bucket))),

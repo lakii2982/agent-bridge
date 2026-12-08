@@ -131,7 +131,8 @@ function proxyAppPorts() {
   let out = '';
   try {
     out = execFileSync('/usr/sbin/lsof', ['-nP', '-iTCP', '-sTCP:LISTEN'], {
-      timeout: 4000,
+      timeout: 1000,
+      killSignal: 'SIGKILL',
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
     });
@@ -165,16 +166,55 @@ function portIsOpen(host, port, timeoutMs = 250) {
   });
 }
 
-/** First open port from the candidate list, then any port a proxy client owns. */
-async function sniffLocalProxy(host = '127.0.0.1') {
-  for (const port of CANDIDATE_PORTS) {
-    if (await portIsOpen(host, port)) return `http://${host}:${port}`;
+/** Check that a listener understands HTTP CONNECT before routing traffic to it. */
+function isHttpProxy(host, port) {
+  return new Promise((resolve) => {
+    const socket = new net.Socket();
+    let statusLine = '';
+    const done = (value) => {
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(value);
+    };
+    const timer = setTimeout(() => done(false), 350);
+    socket.once('connect', () => {
+      socket.write('CONNECT 127.0.0.1:9 HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\r\n');
+    });
+    socket.on('data', (chunk) => {
+      statusLine += chunk.toString('latin1', 0, 1024 - statusLine.length);
+      const end = statusLine.indexOf('\n');
+      if (end !== -1) {
+        done(/^HTTP\/1\.[01] (200|407|502)(?:[ \t]|$)/.test(statusLine.slice(0, end).trimEnd()));
+      } else if (statusLine.length === 1024) {
+        done(false);
+      }
+    });
+    socket.once('error', () => done(false));
+    socket.once('close', () => done(false));
+    socket.connect(port, host);
+  });
+}
+
+async function firstHttpProxy(host, ports) {
+  const verified = await Promise.all(ports.map((port) => isHttpProxy(host, port)));
+  return ports.find((_, index) => verified[index]);
+}
+
+/** Prefer the known ports, then try ports owned by recognised proxy apps. */
+async function sniffLocalProxy(candidatePorts) {
+  const host = '127.0.0.1';
+  let port = await firstHttpProxy(host, candidatePorts ?? CANDIDATE_PORTS);
+  if (port === undefined && candidatePorts === undefined) {
+    const appPorts = proxyAppPorts().filter((candidate) => !CANDIDATE_PORTS.includes(candidate));
+    port = await firstHttpProxy(host, appPorts);
   }
-  for (const port of proxyAppPorts()) {
-    if (CANDIDATE_PORTS.includes(port)) continue;
-    if (await portIsOpen(host, port)) return `http://${host}:${port}`;
-  }
-  return null;
+  return port === undefined ? null : `http://${host}:${port}`;
+}
+
+function proxyUrls(value) {
+  return /^socks(?:4|5h?)?:/i.test(value)
+    ? { url: null, socks: value }
+    : { url: value, socks: null };
 }
 
 function existingEnvProxy() {
@@ -195,30 +235,18 @@ function existingEnvProxy() {
 
 function buildEnv({ url, socks, bypass }) {
   const env = {};
-  const exhaust = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy'];
 
   if (url) {
-    for (const key of exhaust) env[key] = url;
+    for (const key of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy']) env[key] = url;
+    // Node's environment proxy support uses HTTP(S)_PROXY, not ALL_PROXY.
+    env.NODE_USE_ENV_PROXY = '1';
   }
-  if (socks) {
-    for (const key of ['ALL_PROXY', 'all_proxy']) env[key] = socks;
-    // If SOCKS is all we have, do not pretend it is an HTTP proxy: CLIs that
-    // only speak HTTP CONNECT fail confusingly otherwise.
-    if (!url) {
-      for (const key of exhaust) delete env[key];
-    }
-  } else if (url) {
-    for (const key of ['ALL_PROXY', 'all_proxy']) env[key] = url;
-  }
+  if (socks || url) env.ALL_PROXY = env.all_proxy = socks || url;
 
   const mergedBypass = [...new Set([...LOOPBACK_BYPASS, ...(bypass ?? []), ...splitList(process.env.NO_PROXY)])];
   const noProxy = mergedBypass.join(',');
   env.NO_PROXY = noProxy;
   env.no_proxy = noProxy;
-
-  // Node >= 24 honours env proxies for built-in fetch only with this flag set;
-  // ignored by other runtimes, so it is safe to always provide.
-  if (url || socks) env.NODE_USE_ENV_PROXY = '1';
 
   return env;
 }
@@ -233,8 +261,9 @@ function splitList(value) {
 /**
  * Resolve the proxy configuration once per process.
  * Order: explicit override -> existing env -> macOS system proxy -> local port sniff.
+ * Pass sniffPorts to restrict the sniff to a supplied list of candidate ports.
  */
-export async function primeProxy() {
+export async function primeProxy({ sniffPorts } = {}) {
   if (cached) return cached;
 
   const explicit = (process.env.AGENT_BRIDGE_PROXY ?? '').trim();
@@ -244,13 +273,12 @@ export async function primeProxy() {
   }
 
   if (explicit) {
-    const url = explicit;
+    const urls = proxyUrls(explicit);
     cached = {
-      env: buildEnv({ url }),
+      env: buildEnv(urls),
       source: 'AGENT_BRIDGE_PROXY',
-      url,
-      socks: null,
-      detail: `explicit override ${url}`,
+      ...urls,
+      detail: `explicit override ${explicit}`,
     };
     return cached;
   }
@@ -262,11 +290,11 @@ export async function primeProxy() {
   const stale = [];
   for (const candidate of declared) {
     if (await proxyIsAlive(candidate.url)) {
+      const urls = proxyUrls(candidate.url);
       cached = {
-        env: buildEnv({ url: candidate.url }),
+        env: buildEnv(urls),
         source: candidate.source,
-        url: candidate.url,
-        socks: null,
+        ...urls,
         detail: `inherited from ${candidate.source}`,
       };
       return cached;
@@ -308,14 +336,14 @@ export async function primeProxy() {
   }
 
   if (process.env.AGENT_BRIDGE_SNIFF !== '0') {
-    const sniffed = await sniffLocalProxy();
+    const sniffed = await sniffLocalProxy(sniffPorts);
     if (sniffed) {
       cached = {
         env: buildEnv({ url: sniffed }),
         source: 'sniffed',
         url: sniffed,
         socks: null,
-        detail: `no usable declared proxy; found a listener on ${sniffed}`,
+        detail: `no usable declared proxy; found an HTTP proxy on ${sniffed}`,
       };
       return cached;
     }

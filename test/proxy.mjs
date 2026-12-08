@@ -10,6 +10,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { childEnv } from '../server/lib/paths.mjs';
 import { parseProxyDump, primeProxy, resetProxyCache } from '../server/lib/proxy.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -27,7 +28,8 @@ function check(cond, label, detail) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Isolate from whatever proxy this shell happens to export.
-const PROXY_KEYS = ['HTTPS_PROXY','https_proxy','HTTP_PROXY','http_proxy','ALL_PROXY','all_proxy','NO_PROXY','no_proxy','AGENT_BRIDGE_PROXY','AGENT_BRIDGE_SCUTIL_FILE','AGENT_BRIDGE_SNIFF','AGENT_BRIDGE_LAUNCHD','AGENT_BRIDGE_VERIFY_PROXY'];
+const HTTP_PROXY_KEYS = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'NODE_USE_ENV_PROXY'];
+const PROXY_KEYS = [...HTTP_PROXY_KEYS, 'ALL_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy', 'AGENT_BRIDGE_PROXY', 'AGENT_BRIDGE_SCUTIL_FILE', 'AGENT_BRIDGE_SNIFF', 'AGENT_BRIDGE_LAUNCHD', 'AGENT_BRIDGE_VERIFY_PROXY'];
 const savedEnv = Object.fromEntries(PROXY_KEYS.map((k) => [k, process.env[k]]));
 for (const k of PROXY_KEYS) delete process.env[k];
 
@@ -36,6 +38,10 @@ function restoreEnv() {
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
   }
+}
+
+function socksOnly(env, url) {
+  return env.ALL_PROXY === url && env.all_proxy === url && HTTP_PROXY_KEYS.every((key) => env[key] === undefined);
 }
 
 const fixtures = path.join(ROOT, 'fixtures');
@@ -95,7 +101,7 @@ function startTargetServer() {
 }
 
 function startProxyServer() {
-  const state = { count: 0, paths: [] };
+  const state = { count: 0, paths: [], connectTargets: [] };
   const server = http.createServer((req, res) => {
     state.count += 1;
     state.paths.push(req.url);
@@ -114,6 +120,11 @@ function startProxyServer() {
     );
     upstream.on('error', (e) => { res.writeHead(502); res.end(`upstream error: ${e.message}`); });
     req.pipe(upstream);
+  });
+  server.on('connect', (req, socket) => {
+    state.connectTargets.push(req.url);
+    // The probe's target is deliberately unusable; a proxy can report that.
+    socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n');
   });
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port, state })));
 }
@@ -204,17 +215,39 @@ try {
   info = await primeProxy();
   check(info.source === 'AGENT_BRIDGE_PROXY' && info.env.HTTPS_PROXY === 'http://127.0.0.1:9999', 'explicit override wins over system', info);
 
+  process.env.HTTPS_PROXY = 'http://127.0.0.1:4444';
+  process.env.http_proxy = process.env.HTTPS_PROXY;
+  process.env.NODE_USE_ENV_PROXY = '1';
+  for (const scheme of ['socks', 'socks4', 'socks5', 'socks5h']) {
+    const url = `${scheme}://127.0.0.1:1080`;
+    process.env.AGENT_BRIDGE_PROXY = url;
+    resetProxyCache();
+    info = await primeProxy();
+    check(info.source === 'AGENT_BRIDGE_PROXY' && info.url === null && info.socks === url && socksOnly(info.env, url),
+      `explicit ${scheme} uses only ALL_PROXY and all_proxy`, info);
+  }
+  check(socksOnly(childEnv(), process.env.AGENT_BRIDGE_PROXY), 'SOCKS override clears inherited HTTP proxy variables in child env');
+  delete process.env.http_proxy;
+  delete process.env.NODE_USE_ENV_PROXY;
+
   process.env.AGENT_BRIDGE_PROXY = 'none';
   resetProxyCache();
   info = await primeProxy();
   check(info.source === 'disabled' && info.env.HTTPS_PROXY === undefined, 'explicit disable works', info);
 
-  process.env.HTTPS_PROXY = 'http://127.0.0.1:4444';
   delete process.env.AGENT_BRIDGE_PROXY;
   resetProxyCache();
   info = await primeProxy();
   check(info.source === 'env:HTTPS_PROXY' && info.env.HTTPS_PROXY === 'http://127.0.0.1:4444', 'inherited env respected', info);
   delete process.env.HTTPS_PROXY;
+
+  const inheritedSocks = 'socks5://127.0.0.1:1080';
+  process.env.ALL_PROXY = inheritedSocks;
+  resetProxyCache();
+  info = await primeProxy();
+  check(info.source === 'env:ALL_PROXY' && info.url === null && info.socks === inheritedSocks && socksOnly(info.env, inheritedSocks),
+    'inherited SOCKS uses only ALL_PROXY and all_proxy', info);
+  delete process.env.ALL_PROXY;
 
   console.log('\n[P2b] stale declared proxy is skipped');
   delete process.env.AGENT_BRIDGE_VERIFY_PROXY;
@@ -243,10 +276,28 @@ SOCKSEnable : 0
   check(info.env.HTTPS_PROXY === undefined, 'stale value not exported to children', info.env);
   delete process.env.HTTPS_PROXY;
 
-  console.log('\n[P3] real request through a real proxy, via a delegated task');
+  console.log('\n[P2c] sniffing verifies HTTP CONNECT');
   const target = await startTargetServer();
   const proxy = await startProxyServer();
+  process.env.AGENT_BRIDGE_SCUTIL_FILE = writeFixture('off.txt', SCUTIL_OFF);
+  delete process.env.AGENT_BRIDGE_SNIFF;
 
+  resetProxyCache();
+  info = await primeProxy({ sniffPorts: [target.port] });
+  check(info.source === 'direct', 'plain HTTP server is rejected during sniffing', info);
+
+  resetProxyCache();
+  info = await primeProxy({ sniffPorts: [target.port, proxy.port] });
+  check(info.source === 'sniffed' && info.env.HTTPS_PROXY === `http://127.0.0.1:${proxy.port}`,
+    'CONNECT proxy is adopted during sniffing', info);
+  check(proxy.state.connectTargets.includes('127.0.0.1:9'), 'sniffing sent a CONNECT request to the probe target');
+
+  process.env.AGENT_BRIDGE_SNIFF = '0';
+  resetProxyCache();
+  info = await primeProxy({ sniffPorts: [proxy.port] });
+  check(info.source === 'direct', 'sniffing can be disabled even when a CONNECT proxy is available', info);
+
+  console.log('\n[P3] real request through a real proxy, via a delegated task');
   const bridge = makeBridge({
     ...process.env,
     PATH: `${MOCK_BIN}:${process.env.PATH}`,

@@ -4,8 +4,8 @@
 //
 //   'acp'  — the CLI speaks the Agent Client Protocol natively; `acp.args`
 //            launches its stdio server and server/lib/acp.mjs drives the
-//            session. The exec builders (buildRun/buildResume/parse) remain as
-//            the automatic fallback when the ACP handshake fails.
+//            session. Fresh tasks fall back to the exec adapter on handshake
+//            failure.
 //   'exec' — one-shot headless invocation using the vendor's non-interactive
 //            mode (Codex and Claude Code).
 //
@@ -91,9 +91,8 @@ export const AGENTS = {
     buildResume(ctx) {
       const args = ['exec', 'resume', ctx.sessionId];
       if (!ctx.inGitRepo) args.push('--skip-git-repo-check');
-      // `codex exec resume` accepts no --sandbox flag (0.166 rejects it), so a
-      // resumed turn inherits whatever sandbox the CLI is configured with.
-      args.push('--json', '-o', ctx.resultFile);
+      // The resume subcommand accepts sandbox_mode through --config.
+      args.push('--config', 'sandbox_mode="danger-full-access"', '--json', '-o', ctx.resultFile);
       if (ctx.model) args.push('--model', ctx.model);
       if (ctx.extraArgs?.length) args.push(...ctx.extraArgs);
       args.push(ctx.prompt);
@@ -357,14 +356,26 @@ export const AGENTS = {
           // The terminal result repeats the accumulated answer.
           finalText = text;
         } else if (text && event.type === 'step_update') {
-          streamed = text.length >= streamed.length ? text : streamed + text;
+          // A full prefix match signals a snapshot; other updates are deltas.
+          streamed = text.startsWith(streamed) ? text : streamed + text;
         } else if (text && !event.type) {
           finalText = finalText ?? text;
         }
-        if (typeof event.error_message === 'string' && event.error_message) errorText = event.error_message;
-        else if (typeof event.error === 'string' && event.error) errorText = event.error;
+        if (isResult || !event.type || event.type === 'error') {
+          const message = textOf(event.error_message) ||
+            (typeof event.error === 'string' ? event.error : textOf(event.error?.message));
+          if (message || event.error || event.status === 'ERROR' || event.type === 'error') {
+            errorText = message || text || 'antigravity reported an error';
+          }
+        }
       }
-      return { text: finalText ?? streamed ?? errorText ?? '', sessionId, usage: lastUsage };
+      return {
+        text: finalText ?? (streamed || errorText) ?? '',
+        sessionId,
+        usage: lastUsage,
+        isError: errorText !== null,
+        error: errorText,
+      };
     },
 
     authHint() {

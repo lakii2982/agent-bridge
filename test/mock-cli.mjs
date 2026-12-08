@@ -146,7 +146,7 @@ if (isAcp) {
         case 'initialized':
           break;
         case 'session/new': {
-          if (String(msg.params?.cwd ?? '').endsWith('acp-fail')) {
+          if (args.includes('--handshake-fail') || String(msg.params?.cwd ?? '').endsWith('acp-fail')) {
             send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'simulated ACP failure' } });
             break;
           }
@@ -177,6 +177,10 @@ if (isAcp) {
           break;
         }
         case 'session/load':
+          if (args.includes('--handshake-fail')) {
+            send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'simulated ACP load failure' } });
+            break;
+          }
           loaded = true;
           // History replay arrives BEFORE the load response; the client must
           // not fold it into the next answer.
@@ -321,6 +325,10 @@ if (prompt.includes('__PROXY_CHECK__')) {
       break;
     }
     case 'agy': {
+      if (prompt.includes('TRIGGER_AGY_ERROR')) {
+        console.log(JSON.stringify({ type: 'result', status: 'ERROR', error_message: 'quota exhausted' }));
+        break;
+      }
       // Mirrors `agy -p ... --output-format json`: an init event, then one
       // terminal result object carrying the answer, conversation id and usage.
       console.log(JSON.stringify({ type: 'init', conversation_id: 'conv_mock_agy', model: 'mock-model', tools: ['read_file'] }));

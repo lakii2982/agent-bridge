@@ -134,13 +134,11 @@ export function childEnv(extra = {}) {
     CI: process.env.CI ?? '1',
   };
   const proxy = systemProxyEnv();
-  // Going direct must actually mean direct: a dead proxy left in our inherited
-  // env (QuickQ writes one into launchd) would otherwise poison every call.
-  if (!proxy.HTTPS_PROXY && !proxy.HTTP_PROXY && !proxy.ALL_PROXY) {
-    for (const key of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy']) {
-      delete env[key];
-    }
+  // Clear inherited proxy settings that are absent from the selected config.
+  for (const key of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy']) {
+    if (!(key in proxy)) delete env[key];
   }
+  if (proxy.ALL_PROXY && !proxy.HTTP_PROXY) delete env.NODE_USE_ENV_PROXY;
   return { ...env, ...proxy, ...extra };
 }
 

@@ -80,6 +80,7 @@ function commandLine(binPath, args) {
 
 /** Reconcile a stored task with the live process table. */
 function liveStatus(task) {
+  if (!task) return null;
   if (task.status !== 'running' && task.status !== 'starting') return task;
   if (task.runnerPid && isAlive(task.runnerPid)) return task;
   // Runner vanished without writing a terminal state (host reboot, app kill).
@@ -266,7 +267,7 @@ function createTask({
     built = agent.buildRun(ctx);
   }
   // ACP agents also keep their exec args in task.json: the runner falls back
-  // to them when the ACP handshake fails. acpArgs is the ACP server launch line.
+  // to them when a fresh ACP handshake fails. acpArgs is the ACP server launch line.
   const acpArgs =
     protocol === 'acp' && agent.acp
       ? buildAcpLaunch(agent, { agentName: ctx.agentName, extraArgs: ctx.extraArgs })
@@ -403,7 +404,9 @@ async function toolResult(args = {}) {
     Date.now() < deadline
   ) {
     await sleep(Math.min(1000, Math.max(250, deadline - Date.now())));
-    task = liveStatus(readTask(args.task_id));
+    const stored = readTask(args.task_id);
+    if (!stored) throw new Error(`no such task: ${args.task_id}`);
+    task = liveStatus(stored);
   }
 
   const running = task.status === 'running' || task.status === 'starting';
@@ -436,8 +439,9 @@ async function toolResult(args = {}) {
 
 function toolLog(args = {}) {
   if (!args.task_id) throw new Error('task_id is required');
-  const task = liveStatus(readTask(args.task_id));
-  if (!task) throw new Error(`no such task: ${args.task_id}`);
+  const stored = readTask(args.task_id);
+  if (!stored) throw new Error(`no such task: ${args.task_id}`);
+  const task = liveStatus(stored);
   const paths = taskPaths(task.id);
   const lines = Math.min(Math.max(Number(args.tail_lines) || 80, 1), 2000);
   const stream = args.stream === 'stderr' ? 'stderr' : 'stdout';

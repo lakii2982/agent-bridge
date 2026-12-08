@@ -246,9 +246,13 @@ async function runAcp() {
     finish({ code: 0, result });
   } catch (error) {
     if (error.handshake && !canceled && !timedOut) {
-      // Nothing was prompted yet, so re-running through the exec adapter is
-      // safe. (For a resume task the exec CLI may not know the ACP session id;
-      // its error will say so.)
+      if (task.mode === 'resume') {
+        finish({
+          error: `ACP handshake failed while resuming: ${error.message}; exec fallback refused to avoid losing session context`,
+        });
+        return;
+      }
+      // A fresh task has no session context to preserve.
       logLine(`[acp] ${error.message} — falling back to exec protocol`);
       updateTask(id, { protocol: 'exec', fallbackFrom: 'acp' });
       acpClient = null;
