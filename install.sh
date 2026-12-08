@@ -10,11 +10,14 @@
 #   ./install.sh --no-dsh        # skip the DSH bundle and skill links
 #   ./install.sh --no-doctor     # skip the self-check
 #   ./install.sh --keep-legacy   # keep artifacts of the pre-marketplace installer
+#   ./install.sh --strict        # exit non-zero when the self-check reports failures
 #   ./install.sh -h|--help       # show this help
 #
 # What it does, each step idempotent:
-#   1. claude  -> local marketplace add + plugin install/enable (user scope).
-#                 The plugin reads directly from this directory.
+#   1. claude  -> local marketplace add + plugin install/enable/update (user
+#                 scope). Like Codex, Claude copies the plugin into its cache,
+#                 so an installed plugin is refreshed on every run (a restart
+#                 of the host applies the update).
 #   2. codex   -> codex plugin marketplace add + plugin add. Codex copies the
 #                 plugin into ~/.codex/plugins/cache/, so this always reinstalls
 #                 to refresh that copy.
@@ -28,14 +31,18 @@
 #   5. legacy  -> removes what older versions of this script installed: the
 #                 user-scope Claude MCP server, Claude file/skill copies, the
 #                 hand-made Codex registration + file copy, and the loose
-#                 Antigravity skill the plugin now provides. Duplicates confuse.
+#                 Antigravity skill the plugin now provides. Real files are
+#                 backed up (never rm -rf'd), symlinks are removed. Duplicates
+#                 confuse.
 #
 # <claude> is $CLAUDE_CONFIG_DIR or ~/.claude.
 # $AGY_CONFIG_DIR defaults to ~/.gemini/config; $DSH_HOME defaults to ~/.dsh.
 #
-# The Claude, Antigravity and DSH integrations read directly from this
-# repository, so edits here take effect in the next session — re-running this
-# script is only needed to repair the registration. Codex keeps a cached copy.
+# Claude and Codex copy the plugin into their own caches, so re-run this
+# script (and restart the host) after changing the plugin to refresh them.
+# Antigravity and DSH read directly from this repository, so edits there take
+# effect in the next session — re-running this script is only needed to repair
+# the registration.
 # Task history (~/.agent-bridge) is never touched.
 set -eu
 
@@ -45,6 +52,7 @@ AGY_CONFIG_DIR=${AGY_CONFIG_DIR:-"$HOME/.gemini/config"}
 DSH_HOME=${DSH_HOME:-"$HOME/.dsh"}
 RUN_DOCTOR=1
 KEEP_LEGACY=0
+STRICT=0
 WITH_CLAUDE=1
 WITH_CODEX=1
 WITH_AGY=1
@@ -66,6 +74,7 @@ while [ $# -gt 0 ]; do
     --no-agy|--no-antigravity) WITH_AGY=0; shift ;;
     --no-dsh) WITH_DSH=0; shift ;;
     --keep-legacy) KEEP_LEGACY=1; shift ;;
+    --strict) STRICT=1; shift ;;
     --target|--target=*|--no-skill|--no-mcp|--re-register)
       echo "✖ $1 no longer exists: the plugin is installed from this repository" >&2
       echo "  via a local marketplace, so there is nothing to copy or re-register." >&2
@@ -78,7 +87,7 @@ while [ $# -gt 0 ]; do
 done
 
 # --- 1. sanity: is this actually the plugin? ---------------------------------
-# The root plugin.json / mcp_config.json are Antigravity's native manifests;
+# The root plugin.json is Antigravity's native manifest;
 # package.json + cordis.patch.yml are DSH's bundle manifests; assets/logo.svg
 # is the shared icon they all reference. `--help` exits above this check, and
 # `sh -n install.sh` runs no code, so both work in a partial checkout.
@@ -86,8 +95,8 @@ for required in \
   .claude-plugin/plugin.json .claude-plugin/marketplace.json \
   .codex-plugin/plugin.json .agents/plugins/marketplace.json \
   .mcp.json .mcp.codex.json \
-  plugin.json mcp_config.json package.json cordis.patch.yml assets/logo.svg \
-  server/bridge.mjs bin/launch.sh
+  plugin.json package.json cordis.patch.yml assets/logo.svg \
+  server/bridge.mjs bin/launch.sh bin/find-node.sh
 do
   if [ ! -e "$HERE/$required" ]; then
     echo "✖ $required is missing — run this script from inside the agent-bridge folder." >&2
@@ -118,19 +127,7 @@ esac
 echo
 
 # --- 2. node ----------------------------------------------------------------
-find_node() {
-  if command -v node >/dev/null 2>&1; then command -v node; return 0; fi
-  for candidate in \
-    /opt/homebrew/bin/node /usr/local/bin/node /opt/local/bin/node \
-    "$HOME/.volta/bin/node" "$HOME/.local/bin/node" "$HOME/.bun/bin/node" /usr/bin/node
-  do
-    if [ -x "$candidate" ]; then echo "$candidate"; return 0; fi
-  done
-  for candidate in "$HOME"/.nvm/versions/node/*/bin/node; do
-    if [ -x "$candidate" ]; then echo "$candidate"; return 0; fi
-  done
-  return 1
-}
+. "$HERE/bin/find-node.sh"
 
 NODE_BIN=$(find_node) || {
   echo "✖ Node.js not found. Install Node 18+ (brew install node), then re-run." >&2
@@ -138,18 +135,35 @@ NODE_BIN=$(find_node) || {
 }
 echo "✔ node: $NODE_BIN ($("$NODE_BIN" --version))"
 
-# Replace a path with a symlink, idempotently. Existing symlinks are removed;
-# an existing real file/directory is replaced too (these are package/skill
-# slots owned by this install, not user content).
+# Replace a path with a symlink, idempotently. Existing symlinks are removed.
+# A real file/directory is never deleted: it is moved aside to a timestamped
+# backup next to itself so re-running this script can never destroy user
+# content that happens to occupy one of these slots.
 link_path() {
   _src=$1
   _dst=$2
   if [ -L "$_dst" ]; then
     rm -f "$_dst"
   elif [ -e "$_dst" ]; then
-    rm -rf "$_dst"
+    _bak="$_dst.bak.$(date +%s)"
+    mv "$_dst" "$_bak"
+    echo "⚠ $_dst was a real file/directory — backed up to $_bak" >&2
   fi
   ln -s "$_src" "$_dst"
+}
+
+# Remove a legacy path left by older installers: symlinks are deleted outright,
+# anything else is backed up (never rm -rf'd) with a note for manual cleanup.
+remove_legacy() {
+  _path=$1
+  if [ -L "$_path" ]; then
+    rm -f "$_path"
+    echo "✔ removed legacy symlink $_path"
+  elif [ -e "$_path" ]; then
+    _bak="$_path.bak.$(date +%s)"
+    mv "$_path" "$_bak"
+    echo "⚠ $_path is a real file/directory — backed up to $_bak (remove it by hand if unwanted)"
+  fi
 }
 
 # --- 3. claude CLI -----------------------------------------------------------
@@ -191,7 +205,18 @@ else
   fi
 
   if claude_cli plugin list 2>/dev/null | grep -q -F "$PLUGIN@$MARKETPLACE"; then
-    echo "✔ claude plugin $PLUGIN@$MARKETPLACE already installed"
+    # Claude, like Codex, copies the plugin into
+    # ~/.claude/plugins/cache/<marketplace>/<plugin>/<version>/ at install
+    # time. Refresh that copy on every run so code changes actually reach
+    # Claude; a restart of the host applies the update.
+    if claude_cli plugin update "$PLUGIN@$MARKETPLACE" >/dev/null 2>&1; then
+      echo "✔ claude plugin $PLUGIN@$MARKETPLACE updated (cache refreshed; restart the host to apply)"
+    elif claude_cli plugin uninstall "$PLUGIN@$MARKETPLACE" >/dev/null 2>&1 \
+      && claude_cli plugin install "$PLUGIN@$MARKETPLACE" >/dev/null 2>&1; then
+      echo "✔ claude plugin $PLUGIN@$MARKETPLACE reinstalled (plugin update unsupported; cache refreshed)"
+    else
+      echo "⚠ could not refresh the Claude plugin cache — run: claude plugin update $PLUGIN@$MARKETPLACE"
+    fi
   elif claude_cli plugin install "$PLUGIN@$MARKETPLACE"; then
     echo "✔ claude plugin $PLUGIN@$MARKETPLACE installed"
   else
@@ -320,8 +345,7 @@ NODE
     # Older installs copied the skill as a loose file; the plugin now provides
     # it, and the duplicate would show up twice in Antigravity.
     if [ "$KEEP_LEGACY" = 0 ] && [ -e "$AGY_CONFIG_DIR/skills/agent-bridge" ]; then
-      rm -rf "$AGY_CONFIG_DIR/skills/agent-bridge"
-      echo "✔ removed legacy loose Antigravity skill $AGY_CONFIG_DIR/skills/agent-bridge"
+      remove_legacy "$AGY_CONFIG_DIR/skills/agent-bridge"
     fi
   fi
 fi
@@ -431,10 +455,7 @@ else
       fi
     fi
     for legacy in "$CLAUDE_DIR/skills/agent-bridge" "$CLAUDE_DIR/plugins/agent-bridge"; do
-      if [ -e "$legacy" ]; then
-        rm -rf "$legacy"
-        echo "✔ removed legacy copy $legacy"
-      fi
+      remove_legacy "$legacy"
     done
   fi
   # The hand-made Codex registration from before the plugin existed: an
@@ -450,9 +471,8 @@ else
         echo "⚠ legacy [mcp_servers.agent-bridge] found in $CODEX_DIR/config.toml but codex CLI is missing — remove that section by hand"
       fi
     fi
-    if [ -d "$CODEX_DIR/agent-bridge" ]; then
-      rm -rf "$CODEX_DIR/agent-bridge"
-      echo "✔ removed legacy copy $CODEX_DIR/agent-bridge"
+    if [ -e "$CODEX_DIR/agent-bridge" ]; then
+      remove_legacy "$CODEX_DIR/agent-bridge"
     fi
   fi
 fi
@@ -465,6 +485,10 @@ if [ "$RUN_DOCTOR" = 1 ]; then
   if [ "$DOCTOR_STATUS" -ne 0 ]; then
     echo
     echo "⚠ doctor reported failures (exit $DOCTOR_STATUS). Delegation may not work until they are fixed."
+    if [ "$STRICT" = 1 ]; then
+      echo "  --strict: treating doctor failures as a failed install" >&2
+      exit "$DOCTOR_STATUS"
+    fi
   fi
 fi
 
@@ -477,7 +501,7 @@ if [ "$WITH_CLAUDE" = 0 ]; then
 elif [ -z "$CLAUDE_BIN" ]; then
   echo "  claude    skipped (claude CLI not found)"
 else
-  echo "  claude    $PLUGIN@$MARKETPLACE v${VERSION:-?} (user scope, reads from $HERE)"
+  echo "  claude    $PLUGIN@$MARKETPLACE v${VERSION:-?} (user scope, cached copy refreshed from $HERE)"
 fi
 if [ "$WITH_CODEX" = 0 ]; then
   echo "  codex     skipped (--no-codex)"
@@ -513,9 +537,10 @@ Desktop visibility
   DeepSeek Harness Desktop  restart the app; the agent-bridge bundle and skill load from $DSH_HOME.
 
 Sessions that are already running keep the bridge process they started with,
-so open a new session in each host to pick up this install. Claude,
-Antigravity and DSH read directly from this directory; Codex keeps a cached
-copy, so re-run this script after changing the plugin. Then ask for a health
-check:  list_agents {probe: true}
+so open a new session in each host to pick up this install (Claude and Codex
+also need a host restart for the refreshed cached copy to apply; Antigravity
+and DSH read directly from this directory). After changing the plugin, re-run
+this script to refresh the Claude/Codex caches. Then ask for a health check:
+list_agents {probe: true}
 Task history and logs live in ~/.agent-bridge/tasks/
 EOF

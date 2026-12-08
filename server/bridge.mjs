@@ -5,10 +5,11 @@
 // installed agent CLIs. It hands each job to a detached runner and reports
 // progress from the task store, so delegation survives host restarts.
 
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 import { AGENTS, AGENT_IDS, buildAcpLaunch, getAgent } from './adapters.mjs';
 import { childEnv, expandHome, hostPath, isGitRepo, which } from './lib/paths.mjs';
@@ -16,14 +17,15 @@ import { primeProxy, proxyInfo } from './lib/proxy.mjs';
 import {
   WORK_DIR,
   ensureDirs,
+  listCorruptTaskIds,
   listTasks,
   newTaskId,
   readTask,
   readTextFile,
   tailFile,
-  taskDir,
   taskPaths,
   updateTask,
+  withTaskLock,
   writeJsonAtomic,
 } from './lib/store.mjs';
 import { aggregateUsage, quotaHints } from './lib/usage.mjs';
@@ -32,6 +34,8 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER = path.join(HERE, 'runner.mjs');
 const VERSION = '0.7.0';
 const MAX_RESULT_CHARS = 12000;
+const PROBE_TIMEOUT_MS = 5000;
+const execFileAsync = promisify(execFile);
 
 ensureDirs();
 // Resolve the outbound proxy before anything spawns a child.
@@ -55,19 +59,30 @@ function isAlive(pid) {
   }
 }
 
-function probeVersion(binPath) {
+// Async so a slow vendor CLI (or a broken one that never exits) cannot block
+// the stdio event loop: task_status/task_result/cancel_task keep answering
+// while the probes run. Callers run these concurrently.
+async function probeVersion(binPath) {
   try {
-    const out = execFileSync(binPath, ['--version'], {
-      timeout: 8000,
+    const { stdout } = await execFileAsync(binPath, ['--version'], {
+      timeout: PROBE_TIMEOUT_MS,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       env: childEnv(),
     });
-    const first = String(out).trim().split('\n').filter(Boolean)[0];
+    const first = String(stdout).trim().split('\n').filter(Boolean)[0];
     return first ? first.slice(0, 120) : null;
   } catch {
     return null;
   }
+}
+
+// Proxy URLs may embed credentials (`http://user:pass@host:port`). list_agents
+// is shown to the model and copied into logs, so strip the userinfo while
+// keeping the endpoint and the source that explains where it came from.
+function redactProxyText(value) {
+  if (value == null) return null;
+  return String(value).replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, '$1');
 }
 
 function quoteArg(arg) {
@@ -80,26 +95,52 @@ function commandLine(binPath, args) {
 
 /** Reconcile a stored task with the live process table. */
 function liveStatus(task) {
+  if (!task) return null;
   if (task.status !== 'running' && task.status !== 'starting') return task;
   if (task.runnerPid && isAlive(task.runnerPid)) return task;
   // Runner vanished without writing a terminal state (host reboot, app kill).
-  const reconciled = {
-    ...task,
-    status: 'interrupted',
-    error:
-      task.error ??
-      'the runner process is gone and left no final state (host restart or forced kill)',
-  };
-  try {
-    updateTask(task.id, {
-      status: reconciled.status,
-      error: reconciled.error,
+  // Compare-then-write under the task lock: the runner may have finished
+  // between our read and this write, and a stale "running" read must not
+  // clobber that terminal state.
+  return withTaskLock(task.id, () => {
+    const fresh = readTask(task.id);
+    if (!fresh) return task;
+    if (fresh.status !== 'running' && fresh.status !== 'starting') return fresh;
+    if (fresh.runnerPid && isAlive(fresh.runnerPid)) return fresh;
+    const reconciled = {
+      ...fresh,
+      status: 'interrupted',
+      error:
+        fresh.error ??
+        'the runner process is gone and left no final state (host restart or forced kill)',
       finishedAt: new Date().toISOString(),
-    });
-  } catch {
-    // best effort
+      updatedAt: new Date().toISOString(),
+    };
+    try {
+      writeJsonAtomic(taskPaths(fresh.id).task, reconciled);
+    } catch {
+      // best effort
+    }
+    return reconciled;
+  });
+}
+
+/** Read a task, distinguishing a missing id from an unparseable task.json. */
+function readTaskOrThrow(id) {
+  const task = readTask(id);
+  if (task) return task;
+  if (listCorruptTaskIds().includes(id)) {
+    throw new Error(
+      `task ${id} exists but its task.json is corrupt; the state could not be read (see bridge stderr)`,
+    );
   }
-  return reconciled;
+  throw new Error(`no such task: ${id}`);
+}
+
+function corruptTaskNote() {
+  const ids = listCorruptTaskIds();
+  if (!ids.length) return null;
+  return `${ids.length} task.json file(s) could not be parsed and are omitted: ${ids.join(', ')}`;
 }
 
 function summarize(task) {
@@ -135,7 +176,7 @@ function sleep(ms) {
 // tool implementations
 // ---------------------------------------------------------------------------
 
-function toolListAgents(args = {}) {
+async function toolListAgents(args = {}) {
   const probe = args.probe === true;
   // Recent-history quota hints (last 7 days) straight from the task store.
   const hints = quotaHints({ days: 7 });
@@ -143,7 +184,7 @@ function toolListAgents(args = {}) {
     const agent = AGENTS[id];
     const binPath = which(agent.bin);
     const hint = hints[id] ?? null;
-    const entry = {
+    return {
       agent: id,
       label: agent.label,
       available: Boolean(binPath),
@@ -161,15 +202,24 @@ function toolListAgents(args = {}) {
         failed: hint?.failed ?? 0,
         failure_rate: hint?.failure_rate ?? null,
         usage: hint?.usage ?? null,
-        hint: hint?.hint ?? null,
+        // Zero-task agents need no prose; the numbers above already say it.
+        hint: hint?.tasks ? (hint.hint ?? null) : null,
       },
     };
-    if (binPath && probe) {
-      entry.version = probeVersion(binPath);
-      entry.auth = agent.authHint();
-    }
-    return entry;
   });
+
+  if (probe) {
+    // One hung CLI must not serialize the other five: probe concurrently and
+    // cap each probe at PROBE_TIMEOUT_MS.
+    await Promise.all(
+      agents
+        .filter((entry) => entry.available)
+        .map(async (entry) => {
+          entry.version = await probeVersion(entry.binary);
+          entry.auth = AGENTS[entry.agent].authHint();
+        }),
+    );
+  }
 
   return {
     host: {
@@ -181,10 +231,10 @@ function toolListAgents(args = {}) {
         const info = proxyInfo();
         return {
           source: info.source,
-          url: info.url,
-          socks: info.socks ?? null,
-          detail: info.detail,
-          no_proxy: proxyInfo().env?.NO_PROXY ?? null,
+          url: redactProxyText(info.url),
+          socks: redactProxyText(info.socks ?? null),
+          detail: redactProxyText(info.detail),
+          no_proxy: info.env.NO_PROXY ?? null,
         };
       })(),
     },
@@ -214,6 +264,17 @@ function createTask({
   const agent = getAgent(agentId);
   if (!prompt || !String(prompt).trim()) throw new Error('prompt must be a non-empty string');
 
+  // AGENT_BRIDGE_PROTOCOL=exec forces the headless path for ACP regressions.
+  const protocol =
+    process.env.AGENT_BRIDGE_PROTOCOL === 'exec' ? 'exec' : agent.protocol ?? 'exec';
+  if (mode === 'resume') {
+    if (!agent.resume) throw new Error(`${agent.label} cannot resume a session. ${agent.quirks}`);
+    if (!sessionId) throw new Error('resume requires a session id from a previous task');
+    if (protocol === 'exec' && !agent.buildResume) {
+      throw new Error(`${agent.label} requires ACP to resume a session`);
+    }
+  }
+
   const binPath = which(agent.bin);
   if (!binPath) {
     throw new Error(
@@ -241,10 +302,9 @@ function createTask({
     fs.mkdirSync(workCwd, { recursive: true, mode: 0o700 });
   }
 
-  // ACP is the default wire for agents that speak it; AGENT_BRIDGE_PROTOCOL=exec
-  // forces the one-shot headless path (escape hatch for ACP regressions).
-  const protocol =
-    process.env.AGENT_BRIDGE_PROTOCOL === 'exec' ? 'exec' : agent.protocol ?? 'exec';
+  // Only the codex adapter consumes ctx.inGitRepo (to add
+  // --skip-git-repo-check); probing git for every other agent is wasted work.
+  const inGitRepo = agentId === 'codex' ? isGitRepo(workCwd) : false;
 
   const ctx = {
     prompt: String(prompt),
@@ -253,20 +313,13 @@ function createTask({
     resultFile: paths.result,
     extraArgs: Array.isArray(extraArgs) ? extraArgs.map(String) : [],
     agentName: agentName || null,
-    inGitRepo: isGitRepo(workCwd),
+    inGitRepo,
     sessionId,
   };
 
-  let built;
-  if (mode === 'resume') {
-    if (!agent.resume) throw new Error(`${agent.label} cannot resume a session. ${agent.quirks}`);
-    if (!sessionId) throw new Error('resume requires a session id from a previous task');
-    built = agent.buildResume(ctx);
-  } else {
-    built = agent.buildRun(ctx);
-  }
-  // ACP agents also keep their exec args in task.json: the runner falls back
-  // to them when the ACP handshake fails. acpArgs is the ACP server launch line.
+  // ACP resumes pass the session id separately. Only fresh ACP tasks can
+  // fall back to the stored exec command.
+  const built = mode === 'resume' && protocol === 'exec' ? agent.buildResume(ctx) : agent.buildRun(ctx);
   const acpArgs =
     protocol === 'acp' && agent.acp
       ? buildAcpLaunch(agent, { agentName: ctx.agentName, extraArgs: ctx.extraArgs })
@@ -302,7 +355,9 @@ function createTask({
     cwd: paths.dir,
     detached: true,
     stdio: 'ignore',
-    env: childEnv(),
+    // PATH is already resolved in this process; hand it to the detached runner
+    // so it (and every task it starts) skips its own login-shell spawn.
+    env: { ...childEnv(), AGENT_BRIDGE_HOST_PATH: hostPath() },
   });
   runner.unref();
 
@@ -338,8 +393,7 @@ function toolDelegate(args = {}) {
 }
 
 function toolResume(args = {}) {
-  const parent = readTask(args.task_id);
-  if (!parent) throw new Error(`no such task: ${args.task_id}`);
+  const parent = readTaskOrThrow(args.task_id);
   const live = liveStatus(parent);
   // Check capability before session id: "this agent cannot resume at all" is a
   // more useful answer than "this particular task has no session id".
@@ -367,24 +421,30 @@ function toolResume(args = {}) {
 
 function toolStatus(args = {}) {
   if (args.task_id) {
-    const task = readTask(args.task_id);
-    if (!task) throw new Error(`no such task: ${args.task_id}`);
+    const task = readTaskOrThrow(args.task_id);
     const live = liveStatus(task);
     const extra = {
       result_preview: null,
       stderr_tail: live.stderrTail ?? null,
     };
     if (live.status !== 'running' && live.status !== 'starting') {
-      const result = readTextFile(taskPaths(live.id).result, { maxBytes: 2000 });
-      if (result) extra.result_preview = result.slice(0, 800);
+      // Show the same end of the answer that task_result returns; the first
+      // 800 chars are usually setup chatter, not the conclusion.
+      const result = tailFile(taskPaths(live.id).result, { maxBytes: 1600 });
+      if (result) extra.result_preview = result.slice(-800);
     }
     return { ...summarize(live), ...extra };
   }
   const tasks = listTasks({ limit: 20 }).map((task) => summarize(liveStatus(task)));
+  const corruptNote = corruptTaskNote();
+  const note = [tasks.length ? null : 'No delegated tasks yet.', corruptNote]
+    .filter(Boolean)
+    .join(' ');
   return {
     count: tasks.length,
     tasks,
-    note: tasks.length ? undefined : 'No delegated tasks yet.',
+    note: note || undefined,
+    corrupt_task_ids: corruptNote ? listCorruptTaskIds() : undefined,
   };
 }
 
@@ -393,20 +453,17 @@ async function toolResult(args = {}) {
   const waitMs = Math.min(Math.max(Number(args.wait_ms) || 0, 0), 120000);
   const deadline = Date.now() + waitMs;
 
-  let task = readTask(args.task_id);
-  if (!task) throw new Error(`no such task: ${args.task_id}`);
-  task = liveStatus(task);
-
-  while (
-    waitMs > 0 &&
-    (task.status === 'running' || task.status === 'starting') &&
-    Date.now() < deadline
-  ) {
+  let task = liveStatus(readTaskOrThrow(args.task_id));
+  let running;
+  for (;;) {
+    running = task.status === 'running' || task.status === 'starting';
+    if (!running || waitMs === 0 || Date.now() >= deadline) break;
     await sleep(Math.min(1000, Math.max(250, deadline - Date.now())));
-    task = liveStatus(readTask(args.task_id));
+    const stored = readTask(args.task_id);
+    if (!stored) throw new Error(`no such task: ${args.task_id}`);
+    task = liveStatus(stored);
   }
 
-  const running = task.status === 'running' || task.status === 'starting';
   const paths = taskPaths(task.id);
   let text = '';
   if (!running) {
@@ -436,8 +493,7 @@ async function toolResult(args = {}) {
 
 function toolLog(args = {}) {
   if (!args.task_id) throw new Error('task_id is required');
-  const task = liveStatus(readTask(args.task_id));
-  if (!task) throw new Error(`no such task: ${args.task_id}`);
+  const task = liveStatus(readTaskOrThrow(args.task_id));
   const paths = taskPaths(task.id);
   const lines = Math.min(Math.max(Number(args.tail_lines) || 80, 1), 2000);
   const stream = args.stream === 'stderr' ? 'stderr' : 'stdout';
@@ -453,8 +509,7 @@ function toolLog(args = {}) {
 
 function toolCancel(args = {}) {
   if (!args.task_id) throw new Error('task_id is required');
-  const task = readTask(args.task_id);
-  if (!task) throw new Error(`no such task: ${args.task_id}`);
+  const task = readTaskOrThrow(args.task_id);
   if (task.status !== 'running' && task.status !== 'starting') {
     return { task_id: task.id, status: task.status, canceled: false, note: 'task already finished' };
   }
@@ -474,11 +529,41 @@ function toolCancel(args = {}) {
     }
   }
 
-  updateTask(task.id, {
-    canceledAt: new Date().toISOString(),
-    status: signaled ? 'running' : 'canceled',
-    error: signaled ? 'cancel requested; awaiting runner shutdown' : 'runner was already gone',
+  // Compare-then-write under the task lock: the runner may have written a
+  // terminal state while we were signalling, and that must win over ours.
+  // A normal cancel only records intent — no error field — so the runner's
+  // final "canceled by user" is the only outcome the caller sees.
+  const now = new Date().toISOString();
+  const outcome = withTaskLock(task.id, () => {
+    const fresh = readTask(task.id);
+    if (!fresh || (fresh.status !== 'running' && fresh.status !== 'starting')) {
+      return { finished: true, status: fresh?.status ?? 'canceled' };
+    }
+    const next = signaled
+      ? { ...fresh, cancelRequestedAt: now, updatedAt: now }
+      : {
+          ...fresh,
+          status: 'canceled',
+          error: 'canceled by user',
+          finishedAt: now,
+          updatedAt: now,
+        };
+    try {
+      writeJsonAtomic(taskPaths(task.id).task, next);
+    } catch {
+      // best effort: the signal (if any) still ends the run
+    }
+    return { finished: false, status: next.status };
   });
+
+  if (outcome.finished) {
+    return {
+      task_id: task.id,
+      status: outcome.status,
+      canceled: false,
+      note: 'task finished before the cancel was recorded',
+    };
+  }
 
   return {
     task_id: task.id,
@@ -501,7 +586,12 @@ function toolUsageReport(args = {}) {
     }
     agent = args.agent;
   }
-  return aggregateUsage({ days, granularity, agent });
+  const report = aggregateUsage({ days, granularity, agent });
+  // aggregateUsage just read every task, so listCorruptTaskIds reflects this
+  // scan. Surface unparseable files instead of silently dropping them.
+  const corruptNote = corruptTaskNote();
+  if (corruptNote) report.notes.push(corruptNote);
+  return report;
 }
 
 // ---------------------------------------------------------------------------
@@ -602,7 +692,7 @@ const TOOLS = [
   {
     name: 'resume_task',
     description:
-      `Continue a finished task in the same agent session with a follow-up prompt. Creates a NEW task id linked to the same CLI session. Supported by every bundled agent (${AGENT_IDS.join(', ')}). ACP agents resume over session/load.`,
+      `Continue a finished task in the same agent session with a follow-up prompt. Creates a NEW task id linked to the same CLI session. Supported by every bundled agent (${AGENT_IDS.join(', ')}): ACP agents resume over session/load|session/resume, codex over 'codex exec resume' (with a full-access sandbox override), claude over --resume. ACP handshake failures fall back to exec only for fresh tasks — resume tasks never fall back, and dsh requires ACP to resume a session.`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -674,15 +764,6 @@ function replyError(id, code, message) {
   send({ jsonrpc: '2.0', id, error: { code, message } });
 }
 
-async function callTool(name, args) {
-  const handler = HANDLERS[name];
-  if (!handler) throw new Error(`unknown tool: ${name}`);
-  const payload = await handler(args ?? {});
-  return {
-    content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
-  };
-}
-
 async function handle(message) {
   const { id, method, params } = message;
   const isNotification = id === undefined || id === null;
@@ -713,12 +794,14 @@ async function handle(message) {
 
       case 'tools/call': {
         const name = params?.name;
-        if (!HANDLERS[name]) {
+        if (!Object.hasOwn(HANDLERS, name)) {
           return replyError(id, -32602, `unknown tool: ${name}`);
         }
         try {
-          const result = await callTool(name, params?.arguments);
-          return reply(id, result);
+          const payload = await HANDLERS[name](params?.arguments ?? {});
+          return reply(id, {
+            content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+          });
         } catch (error) {
           // Tool-level failures are reported in-band so the model can react.
           return reply(id, {

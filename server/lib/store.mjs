@@ -1,9 +1,9 @@
 // Task persistence.
 //
 // Every delegated job is a directory under ~/.agent-bridge/tasks/<id>/
-// holding task.json (state), stdout.log, stderr.log, result.md and — once
-// finished — a `done` marker. Writes go through a temp file + rename so a
-// reader never sees a half-written task.json.
+// holding task.json (state), stdout.log, stderr.log, and result.md. State
+// writes go through a temp file + rename so a reader never sees a half-written
+// task.json.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -22,7 +22,7 @@ export function ensureDirs() {
   }
 }
 
-export function taskDir(id) {
+function taskDir(id) {
   if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error(`Invalid task id: ${id}`);
   return path.join(TASKS_DIR, id);
 }
@@ -35,7 +35,6 @@ export function taskPaths(id) {
     stdout: path.join(dir, 'stdout.log'),
     stderr: path.join(dir, 'stderr.log'),
     result: path.join(dir, 'result.md'),
-    done: path.join(dir, 'done'),
   };
 }
 
@@ -50,26 +49,117 @@ export function writeJsonAtomic(file, value) {
   fs.renameSync(tmp, file);
 }
 
-export function writeJsonAtomicSync(file, value) {
-  writeJsonAtomic(file, value);
+// ---------------------------------------------------------------------------
+// Corruption tracking
+// ---------------------------------------------------------------------------
+
+// Ids whose task.json failed to parse in this process. The bridge surfaces
+// them in task_status/usage_report so a broken file does not silently vanish.
+const corruptTaskIds = new Set();
+
+export function listCorruptTaskIds() {
+  return [...corruptTaskIds];
 }
 
 export function readTask(id) {
   const paths = taskPaths(id);
-  if (!fs.existsSync(paths.task)) return null;
+  if (!fs.existsSync(paths.task)) {
+    corruptTaskIds.delete(id);
+    return null;
+  }
   try {
-    return JSON.parse(fs.readFileSync(paths.task, 'utf8'));
+    const task = JSON.parse(fs.readFileSync(paths.task, 'utf8'));
+    corruptTaskIds.delete(id);
+    return task;
   } catch {
+    if (!corruptTaskIds.has(id)) {
+      // Log once per file; status polling must not flood stderr.
+      process.stderr.write(`[agent-bridge] corrupt task.json: ${paths.task}\n`);
+      corruptTaskIds.add(id);
+    }
     return null;
   }
 }
 
+// ---------------------------------------------------------------------------
+// Per-task write lock
+// ---------------------------------------------------------------------------
+
+// The bridge (cancel_task, liveStatus) and the detached runner (session id,
+// final state) write the same task.json from different processes. Without a
+// lock their read-modify-write cycles clobber each other: a cancel can be
+// overwritten by a finish, or a captured sessionId can be lost.
+// Critical sections only read and replace task.json. Reclaim a crashed
+// holder's lock after 2s and cap the bridge's synchronous wait at 3s.
+const LOCK_STALE_MS = 2000;
+const LOCK_RETRY_MS = 5;
+const LOCK_WAIT_MS = 3000;
+
+// Node permits Atomics.wait on the main thread, so updateTask() can stay sync.
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Run `fn` while holding the task's lock file (task.json.lock).
+ * Re-entrant calls would deadlock — never call updateTask/withTaskLock from
+ * inside the callback; write through writeJsonAtomic instead.
+ */
+export function withTaskLock(id, fn) {
+  const lock = `${taskPaths(id).task}.lock`;
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  let fd = null;
+  while (fd === null) {
+    try {
+      fd = fs.openSync(lock, 'wx', 0o600);
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      if (Date.now() >= deadline) {
+        throw new Error(`timed out waiting for task lock: ${lock}`);
+      }
+      let stale = false;
+      try {
+        stale = Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS;
+      } catch {
+        // Raced with the holder releasing it; retry (subject to the deadline).
+      }
+      if (stale) {
+        try {
+          fs.unlinkSync(lock);
+        } catch {
+          // The lock disappeared or could not be removed; keep retrying.
+        }
+      }
+      sleepSync(LOCK_RETRY_MS);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore
+    }
+    try {
+      fs.unlinkSync(lock);
+    } catch {
+      // Someone broke a stale lock we still held; nothing to release.
+    }
+  }
+}
+
 export function updateTask(id, patch) {
-  const current = readTask(id);
-  if (!current) return null;
-  const next = { ...current, ...patch, updatedAt: new Date().toISOString() };
-  writeJsonAtomic(taskPaths(id).task, next);
-  return next;
+  const paths = taskPaths(id);
+  if (!fs.existsSync(paths.task)) return null;
+  return withTaskLock(id, () => {
+    // Merge onto the freshest on-disk copy, not the caller's stale read.
+    const current = readTask(id);
+    if (!current) return null;
+    const next = { ...current, ...patch, updatedAt: new Date().toISOString() };
+    writeJsonAtomic(paths.task, next);
+    return next;
+  });
 }
 
 export function listTaskIds() {
@@ -132,8 +222,4 @@ export function readTextFile(file, { maxBytes = 200000 } = {}) {
   } catch {
     return '';
   }
-}
-
-export function isRunning(task) {
-  return task?.status === 'running';
 }

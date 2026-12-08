@@ -49,6 +49,43 @@ export function normalizeUsage(raw) {
   return Object.keys(usage).length ? usage : null;
 }
 
+// Task ids created by newTaskId() embed a UTC creation stamp:
+//   t_YYYYMMDDHHMMSS_<hex>
+// Seeded/legacy ids (t_usagefix_mid, t_legacy_no_ts, ...) do not, and must
+// always be read: their task.json is the only source of truth for their age.
+const TASK_ID_STAMP = /^t_(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})_/;
+
+/** UTC creation time encoded in a task id, or null for seeded/legacy ids. */
+export function taskIdTimestamp(id) {
+  const match = TASK_ID_STAMP.exec(String(id ?? ''));
+  if (!match) return null;
+  const [y, mo, d, h, mi, s] = match.slice(1).map(Number);
+  const ms = Date.UTC(y, mo - 1, d, h, mi, s);
+  // Reject overflowed fields (month 13, day 32, ...) instead of silently
+  // normalizing an id that was never produced by newTaskId().
+  const parsed = new Date(ms);
+  if (
+    parsed.getUTCFullYear() !== y ||
+    parsed.getUTCMonth() !== mo - 1 ||
+    parsed.getUTCDate() !== d ||
+    parsed.getUTCHours() !== h ||
+    parsed.getUTCMinutes() !== mi ||
+    parsed.getUTCSeconds() !== s
+  ) {
+    return null;
+  }
+  return ms;
+}
+
+/**
+ * True when a stamped task id is older than `cutoffMs`. Ids without a stamp
+ * return false so seeded/legacy tasks are never skipped by the fast path.
+ */
+export function taskIdTooOld(id, cutoffMs) {
+  const stamp = taskIdTimestamp(id);
+  return stamp !== null && stamp < cutoffMs;
+}
+
 function startOfLocalDay(ms) {
   const d = new Date(ms);
   d.setHours(0, 0, 0, 0);
@@ -127,10 +164,15 @@ export function aggregateUsage({ days = 7, granularity = 'day', agent = null, no
   const bucketKey = granularity === 'week' ? isoWeekKey : localDayKey;
 
   const byAgent = new Map();
-  let totalTasks = 0;
-  const totalByStatus = {};
+
+  // The id encodes the UTC creation time, so tasks older than the window can be
+  // skipped without reading task.json (which carries the full prompt). Keep a
+  // one-day margin: the window start is local-midnight based, while the id stamp
+  // is UTC, and no task older than this margin can still fall inside the window.
+  const idCutoff = from - dayMs;
 
   for (const id of listTaskIds()) {
+    if (taskIdTooOld(id, idCutoff)) continue;
     const task = readTask(id);
     const created = Date.parse(task?.createdAt ?? '');
     if (!task || !Number.isFinite(created) || created < from) continue;
@@ -174,9 +216,6 @@ export function aggregateUsage({ days = 7, granularity = 'day', agent = null, no
       bucket.duration_ms += task.durationMs;
     }
     if (usage) addUsage(bucket.usage, usage);
-
-    totalTasks += 1;
-    totalByStatus[status] = (totalByStatus[status] ?? 0) + 1;
   }
 
   const agents = [...byAgent.values()].map(finalizeAgent)
@@ -228,9 +267,8 @@ function fmtTokens(n) {
 }
 
 /** One short human-readable line per agent; always present when it has tasks. */
-function hintLine({ tasks, terminal, failed, failure_rate, usage }) {
-  if (!tasks) return 'no tasks in the last 7 days';
-  const parts = [`${tasks} task${tasks === 1 ? '' : 's'} in 7d`];
+function hintLine({ days, tasks, terminal, failure_rate, usage }) {
+  const parts = [`${tasks} task${tasks === 1 ? '' : 's'} in ${days}d`];
   if (terminal > 0) parts.push(`${Math.round((failure_rate ?? 0) * 100)}% failed`);
   const total = usage?.total ?? 0;
   if (total > 0) parts.push(`${fmtTokens(total)} tokens`);
@@ -255,9 +293,9 @@ export function quotaHints({ days = 7, now = Date.now() } = {}) {
       failure_rate: entry.failure_rate,
       usage: Object.keys(entry.usage).length ? entry.usage : null,
       hint: hintLine({
+        days,
         tasks: entry.tasks,
         terminal: entry.terminal,
-        failed: entry.failed,
         failure_rate: entry.failure_rate ?? 0,
         usage: entry.usage,
       }),

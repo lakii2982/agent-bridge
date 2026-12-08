@@ -5,9 +5,12 @@
 // drift. The doctor re-reads each CLI's own --help and reports any flag the
 // adapter relies on that no longer exists, plus auth, PATH and proxy health.
 //
+// Independent checks run concurrently and every probe shares a global deadline,
+// so a half-broken machine fails fast instead of looking hung.
+//
 // Exits 0 when everything it can check is healthy, 1 otherwise.
 
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -26,6 +29,15 @@ const smokeIndex = argv.indexOf('--smoke');
 const smokeAgent = smokeIndex >= 0 ? argv[smokeIndex + 1] : null;
 const skipNetwork = argv.includes('--offline');
 
+// Per-probe ceilings (was 15s/20s/20s/3.5s) and one wall-clock budget for all
+// independent checks. --smoke is a real model run and stays outside the budget.
+const VERSION_TIMEOUT_MS = 5000;
+const HELP_TIMEOUT_MS = 10000;
+const ACP_TIMEOUT_MS = 10000;
+const NETWORK_TIMEOUT_MS = 2500;
+const BRIDGE_BOOT_TIMEOUT_MS = 8000;
+const GLOBAL_DEADLINE_MS = Date.now() + 60000;
+
 const VENDOR_HOSTS = [
   ['api.openai.com', 443, 'codex'],
   ['api.anthropic.com', 443, 'claude'],
@@ -36,11 +48,33 @@ const VENDOR_HOSTS = [
 ];
 
 const results = [];
-const notes = [];
+
+/** Remaining time for a probe, clamped so a passed deadline fails fast. */
+function probeTimeout(limit) {
+  return Math.max(250, Math.min(limit, GLOBAL_DEADLINE_MS - Date.now()));
+}
+
+// Deterministic report order regardless of which concurrent check finished
+// first: fixed areas, then messages/states within an area.
+const AREA_ORDER = ['runtime', 'path', 'proxy', 'network', 'bridge', ...AGENT_IDS, 'agents', 'smoke'];
+function areaRank(area) {
+  const rank = AREA_ORDER.indexOf(area);
+  return rank === -1 ? AREA_ORDER.length : rank;
+}
 
 function record(status, area, message, detail) {
   results.push({ status, area, message, detail });
-  if (!asJson) {
+}
+
+function flushRecords() {
+  results.sort(
+    (a, b) =>
+      areaRank(a.area) - areaRank(b.area) ||
+      String(a.message).localeCompare(String(b.message)) ||
+      String(a.status).localeCompare(String(b.status)),
+  );
+  if (asJson) return;
+  for (const { status, area, message, detail } of results) {
     const icon = status === 'ok' ? '✔' : status === 'warn' ? '⚠' : '✖';
     console.log(`${icon} [${area}] ${message}`);
     if (detail) {
@@ -49,21 +83,54 @@ function record(status, area, message, detail) {
   }
 }
 
-function capture(bin, args, timeout = 15000) {
-  // spawnSync, not execFileSync: some CLIs (agy among them) print their usage
-  // text to stderr and exit 0, which execFileSync drops on the success path.
-  const out = spawnSync(bin, args, {
-    timeout,
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    env: childEnv(),
-    maxBuffer: 8 * 1024 * 1024,
+// Async spawn (not spawnSync): the checks must overlap. Some CLIs (agy among
+// them) print their usage text to stderr and exit 0, so both streams are kept.
+function capture(bin, args, timeout = VERSION_TIMEOUT_MS) {
+  const capped = probeTimeout(timeout);
+  return new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let child;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        child?.kill('SIGKILL');
+      } catch {
+        // already gone
+      }
+      resolve(result);
+    };
+    const timer = setTimeout(
+      () => finish({ ok: false, output: `${stdout}${stderr}`, error: `timed out after ${capped}ms` }),
+      capped,
+    );
+    try {
+      child = spawn(bin, args, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: childEnv(),
+      });
+    } catch (error) {
+      finish({ ok: false, output: '', error: error.message });
+      return;
+    }
+    child.stdout.on('data', (chunk) => {
+      if (stdout.length < 8 * 1024 * 1024) stdout += String(chunk);
+    });
+    child.stderr.on('data', (chunk) => {
+      if (stderr.length < 8 * 1024 * 1024) stderr += String(chunk);
+    });
+    child.on('error', (error) => finish({ ok: false, output: `${stdout}${stderr}`, error: error.message }));
+    child.on('close', (code) =>
+      finish({
+        ok: code === 0,
+        output: `${stdout}${stderr}`,
+        error: code ? `exit code ${code}` : null,
+      }),
+    );
   });
-  return {
-    ok: out.status === 0 && !out.error,
-    output: `${out.stdout ?? ''}${out.stderr ?? ''}`,
-    error: out.error?.message ?? (out.status ? `exit code ${out.status}` : null),
-  };
 }
 
 function parseVersion(text) {
@@ -71,7 +138,7 @@ function parseVersion(text) {
   return line ? line.trim().slice(0, 120) : null;
 }
 
-async function checkRuntime() {
+function checkRuntime() {
   record('ok', 'runtime', `node ${process.version} on ${process.platform}/${process.arch}`, `home ${os.homedir()}`);
   const entries = hostPath().split(':').filter(Boolean);
   const hasHomebrew = entries.includes('/opt/homebrew/bin');
@@ -98,7 +165,7 @@ async function checkProxy() {
     if (endpoint) {
       try {
         const url = new URL(endpoint);
-        const reachable = await canReach(url.hostname, Number(url.port || 80), 2500);
+        const reachable = await canReach(url.hostname, Number(url.port || 80), probeTimeout(2500));
         record(
           reachable ? 'ok' : 'fail',
           'proxy',
@@ -116,12 +183,13 @@ async function checkProxy() {
 
   if (skipNetwork) return;
 
-  const direct = [];
-  for (const [host, port, agent] of VENDOR_HOSTS) {
-    const ok = await canReach(host, port, 3500);
-    direct.push(`${host}:${port} ${ok ? 'reachable' : 'unreachable'} (${agent})`);
-  }
-  const anyDirect = direct.some((line) => line.includes('reachable'));
+  const reachable = await Promise.all(
+    VENDOR_HOSTS.map(([host, port]) => canReach(host, port, probeTimeout(NETWORK_TIMEOUT_MS))),
+  );
+  const direct = VENDOR_HOSTS.map(
+    ([host, port, agent], index) => `${host}:${port} ${reachable[index] ? 'reachable' : 'unreachable'} (${agent})`,
+  );
+  const anyDirect = reachable.some(Boolean);
   record(
     anyDirect ? 'ok' : 'warn',
     'network',
@@ -137,7 +205,10 @@ async function checkBridgeBoots() {
   child.stderr.on('data', () => {});
 
   const done = new Promise((resolve) => {
-    const timer = setTimeout(() => resolve({ ok: false, reason: 'timeout after 8s' }), 8000);
+    const timer = setTimeout(
+      () => resolve({ ok: false, reason: `timeout after ${probeTimeout(BRIDGE_BOOT_TIMEOUT_MS)}ms` }),
+      probeTimeout(BRIDGE_BOOT_TIMEOUT_MS),
+    );
     child.stdout.on('data', () => {
       for (const line of stdout.split('\n')) {
         if (!line.trim()) continue;
@@ -170,42 +241,56 @@ async function checkBridgeBoots() {
   }
 }
 
-function checkAgents() {
+async function checkAgents() {
+  const rows = await Promise.all(
+    AGENT_IDS.map(async (id) => {
+      const agent = AGENTS[id];
+      const binPath = which(agent.bin);
+      if (!binPath) return { id, binPath: null };
+      // Version and every help probe for this agent can run together; the
+      // per-agent results are recorded in a fixed order below.
+      const [versionOut, ...helpOuts] = await Promise.all([
+        capture(binPath, ['--version'], VERSION_TIMEOUT_MS),
+        ...(agent.helpProbes ?? []).map((probe) => capture(binPath, probe.args, HELP_TIMEOUT_MS)),
+      ]);
+      return { id, binPath, versionOut, helpOuts };
+    }),
+  );
+
   const available = [];
-  for (const id of AGENT_IDS) {
-    const agent = AGENTS[id];
-    const binPath = which(agent.bin);
-    if (!binPath) {
-      record('warn', id, `${agent.bin} not found on PATH — skipped`, 'Install it, or symlink it into /usr/local/bin.');
+  for (const row of rows) {
+    const agent = AGENTS[row.id];
+    if (!row.binPath) {
+      record('warn', row.id, `${agent.bin} not found on PATH — skipped`, 'Install it, or symlink it into /usr/local/bin.');
       continue;
     }
-    available.push(id);
+    available.push(row.id);
 
-    const version = parseVersion(capture(binPath, ['--version']).output ?? '');
-    record('ok', id, `${binPath}${version ? ` — ${version}` : ''}`);
+    const version = parseVersion(row.versionOut?.output ?? '');
+    record('ok', row.id, `${row.binPath}${version ? ` — ${version}` : ''}`);
 
     const auth = agent.authHint();
     record(
       auth.state === 'unknown' ? 'warn' : 'ok',
-      id,
+      row.id,
       `auth ${auth.state}: ${auth.detail}`,
       auth.state === 'unknown' ? `Run the vendor's login command before delegating.` : null,
     );
 
-    for (const probe of agent.helpProbes ?? []) {
-      const out = capture(binPath, probe.args, 20000);
+    for (const [index, probe] of (agent.helpProbes ?? []).entries()) {
+      const out = row.helpOuts?.[index] ?? { output: '' };
       const haystack = out.output ?? '';
       if (!haystack.trim()) {
-        record('warn', id, `\`${agent.bin} ${probe.args.join(' ')}\` printed nothing — cannot verify flags`);
+        record('warn', row.id, `\`${agent.bin} ${probe.args.join(' ')}\` printed nothing — cannot verify flags`);
         continue;
       }
       const missing = probe.expect.filter((flag) => !haystack.includes(flag));
       if (missing.length === 0) {
-        record('ok', id, `flags verified in \`${agent.bin} ${probe.args.join(' ')}\``, probe.expect.join(' '));
+        record('ok', row.id, `flags verified in \`${agent.bin} ${probe.args.join(' ')}\``, probe.expect.join(' '));
       } else {
         record(
           'fail',
-          id,
+          row.id,
           `adapter uses flags this CLI no longer advertises: ${missing.join(', ')}`,
           `run \`${agent.bin} ${probe.args.join(' ')}\` and update server/adapters.mjs`,
         );
@@ -256,7 +341,8 @@ async function checkAcpHandshake(agentId) {
 
   const request = (id, method, params) =>
     new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`${method} timed out after 20s`)), 20000);
+      const timeout = probeTimeout(ACP_TIMEOUT_MS);
+      const timer = setTimeout(() => reject(new Error(`${method} timed out after ${timeout}ms`)), timeout);
       waiters.set(id, (msg) => {
         clearTimeout(timer);
         if (msg.error) reject(new Error(`${method}: ${msg.error.message ?? JSON.stringify(msg.error)}`));
@@ -354,20 +440,21 @@ async function main() {
   if (!asJson) {
     console.log('\nagent-bridge doctor\n===================');
   }
-  await checkRuntime();
-  await checkProxy();
-  await checkBridgeBoots();
-  const available = checkAgents();
-  for (const id of available) {
-    await checkAcpHandshake(id);
-  }
+  checkRuntime();
+  // Independent areas overlap: agent/help probes, proxy health and the bridge
+  // boot check do not depend on each other.
+  const [available] = await Promise.all([checkAgents(), checkProxy(), checkBridgeBoots()]);
+  // ACP handshakes are independent per agent too.
+  await Promise.all(available.map((id) => checkAcpHandshake(id)));
   if (smokeAgent) await runSmoke(smokeAgent);
+
+  flushRecords();
 
   const failures = results.filter((r) => r.status === 'fail');
   const warnings = results.filter((r) => r.status === 'warn');
 
   if (asJson) {
-    console.log(JSON.stringify({ ok: failures.length === 0, results, notes }, null, 2));
+    console.log(JSON.stringify({ ok: failures.length === 0, results }, null, 2));
   } else {
     console.log(`\n${results.filter((r) => r.status === 'ok').length} ok, ${warnings.length} warning(s), ${failures.length} failure(s)`);
     if (failures.length) {

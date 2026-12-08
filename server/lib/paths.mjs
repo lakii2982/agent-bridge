@@ -56,10 +56,19 @@ export function basePath() {
  */
 export function hostPath() {
   if (cachedPath) return cachedPath;
+  // The bridge resolves PATH once (login shell + fallbacks) and hands the
+  // result to every detached runner. A runner is a brand-new process, so
+  // without this it would pay for its own login-shell spawn on every task.
+  const inherited = process.env.AGENT_BRIDGE_HOST_PATH;
+  if (inherited && inherited.includes('/')) {
+    cachedPath = inherited;
+    return cachedPath;
+  }
   let resolved = basePath();
   const shell = process.env.SHELL || '/bin/zsh';
   try {
-    // -l so shell profiles apply; -i so PATH additions in .zshrc land.
+    // -l loads login profiles, and -i is intentional: zsh only reads .zshrc
+    // in interactive shells, and macOS users often set PATH there.
     const out = execFileSync(shell, ['-ilc', 'printf "%s" "$PATH"'], {
       timeout: 6000,
       encoding: 'utf8',
@@ -78,10 +87,6 @@ export function hostPath() {
   }
   cachedPath = resolved;
   return resolved;
-}
-
-export function resetPathCache() {
-  cachedPath = null;
 }
 
 /**
@@ -134,13 +139,11 @@ export function childEnv(extra = {}) {
     CI: process.env.CI ?? '1',
   };
   const proxy = systemProxyEnv();
-  // Going direct must actually mean direct: a dead proxy left in our inherited
-  // env (QuickQ writes one into launchd) would otherwise poison every call.
-  if (!proxy.HTTPS_PROXY && !proxy.HTTP_PROXY && !proxy.ALL_PROXY) {
-    for (const key of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy']) {
-      delete env[key];
-    }
+  // Clear inherited proxy settings that are absent from the selected config.
+  for (const key of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy']) {
+    if (!(key in proxy)) delete env[key];
   }
+  if (proxy.ALL_PROXY && !proxy.HTTP_PROXY) delete env.NODE_USE_ENV_PROXY;
   return { ...env, ...proxy, ...extra };
 }
 

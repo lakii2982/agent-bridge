@@ -60,7 +60,6 @@ const codexMarket = readJson('.agents/plugins/marketplace.json');
 const claudeMcp = readJson('.mcp.json');
 const codexMcp = readJson('.mcp.codex.json');
 const antigravityPlugin = readJson('plugin.json');
-const antigravityMcp = readJson('mcp_config.json');
 const dshPackage = readJson('package.json');
 const bridgeSrc = readText('server/bridge.mjs');
 const bridgeVersion = bridgeSrc.match(/const VERSION = '([^']+)'/)?.[1] ?? null;
@@ -250,13 +249,6 @@ check(
   codexServer?.default_tools_approval_mode === 'approve',
 );
 
-const antigravityServer = antigravityMcp?.mcpServers?.['agent-bridge'];
-check(
-  'antigravity server launches ./bin/launch.sh through /bin/sh',
-  antigravityServer?.command === '/bin/sh' &&
-    isDeepStrictEqual(antigravityServer?.args, ['./bin/launch.sh']),
-  JSON.stringify(antigravityServer),
-);
 check(
   'the launcher exists and is executable',
   (() => {

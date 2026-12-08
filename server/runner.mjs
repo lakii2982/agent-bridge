@@ -57,12 +57,20 @@ const protocol = task.protocol ?? agent.protocol ?? 'exec';
 const stdoutFd = fs.openSync(paths.stdout, 'a', 0o600);
 const stderrFd = fs.openSync(paths.stderr, 'a', 0o600);
 
+// Cancel sequence: on SIGTERM the runner asks the ACP server to cancel and
+// gives the in-flight prompt this long to settle (or the server to exit)
+// before escalating to SIGTERM, then SIGKILL. Exec runs get no protocol grace
+// because there is no cancel channel.
+const CANCEL_PROTOCOL_GRACE_MS = 2000;
+const CANCEL_KILL_GRACE_MS = 2000;
+
 let child = null;
 let acpClient = null;
 let timer = null;
 let timedOut = false;
 let canceled = false;
 let settled = false;
+const killTimers = [];
 
 function logLine(line) {
   try {
@@ -101,10 +109,24 @@ function killChild(signal = 'SIGTERM') {
   }
 }
 
+function scheduleKill(signal, delayMs) {
+  const t = setTimeout(() => {
+    if (!settled) killChild(signal);
+  }, delayMs);
+  t.unref?.();
+  killTimers.push(t);
+}
+
+function clearKillTimers() {
+  for (const t of killTimers) clearTimeout(t);
+  killTimers.length = 0;
+}
+
 function finish({ code = null, signal = null, error = null, result = null } = {}) {
   if (settled) return;
   settled = true;
   if (timer) clearTimeout(timer);
+  clearKillTimers();
   closeFds();
 
   const stdoutText = tailFile(paths.stdout, { maxBytes: 4000000 });
@@ -153,14 +175,15 @@ function finish({ code = null, signal = null, error = null, result = null } = {}
 
   const stderrTail = tailFile(paths.stderr, { maxBytes: 4000, maxLines: 40 });
   // Timeout/cancel own the narrative: a killed ACP server also rejects its
-  // pending prompt, but "exited with signal SIGTERM" is a symptom, not the cause.
+  // pending prompt, but "exited with signal SIGTERM" is a symptom, not the
+  // cause. A user cancel must never surface the runner's own kill as an error.
   const failureNote =
     status === 'succeeded'
       ? null
-      : timedOut
-        ? `timed out after ${task.timeoutMs} ms`
-        : canceled
-          ? error ?? 'canceled'
+      : status === 'canceled'
+        ? 'canceled by user'
+        : timedOut
+          ? `timed out after ${task.timeoutMs} ms`
           : error ??
             (result
               ? `agent stopped with stopReason "${stopReason}"`
@@ -174,40 +197,37 @@ function finish({ code = null, signal = null, error = null, result = null } = {}
     stopReason,
     usage,
     finishedAt: new Date().toISOString(),
-    // task.startedAt is not visible here (the object was read before this
-    // runner wrote it), so the clock start is captured in startedAtMs below.
     durationMs: Math.max(0, Date.now() - startedAtMs),
-    resultChars: text.length,
     error: failureNote,
     stderrTail: stderrTail || null,
   });
 
-  try {
-    fs.writeFileSync(paths.done, `${status}\n`, { mode: 0o600 });
-  } catch {
-    // ignore
-  }
-
   process.exit(0);
 }
 
-process.on('SIGTERM', () => {
+function beginCancel() {
+  if (settled) return;
   canceled = true;
-  acpClient?.cancel();
+  if (acpClient) {
+    // Protocol cancel first: the agent may still flush its answer or save
+    // state. SIGTERM is the fallback, not the first move.
+    acpClient.cancel();
+    scheduleKill('SIGTERM', CANCEL_PROTOCOL_GRACE_MS);
+    scheduleKill('SIGKILL', CANCEL_PROTOCOL_GRACE_MS + CANCEL_KILL_GRACE_MS);
+    return;
+  }
   killChild('SIGTERM');
-  setTimeout(() => killChild('SIGKILL'), 2000).unref?.();
-  // finish() runs from the child's close/exit path; if nothing started, do it now.
-  if (!child && !acpClient) finish({ error: 'canceled before start' });
-});
+  scheduleKill('SIGKILL', CANCEL_KILL_GRACE_MS);
+  // finish() normally runs from the child's close/exit path; if nothing was
+  // started yet there is no such event, so record the cancel here.
+  if (!child) finish({ error: 'canceled by user' });
+}
 
-process.on('SIGINT', () => {
-  canceled = true;
-  acpClient?.cancel();
-  killChild('SIGTERM');
-});
+process.on('SIGTERM', beginCancel);
+process.on('SIGINT', beginCancel);
 
 const startedAtMs = Date.now();
-updateTask(id, { runnerPid: process.pid, startedAt: new Date(startedAtMs).toISOString() });
+updateTask(id, { runnerPid: process.pid });
 
 if (Number(task.timeoutMs) > 0) {
   timer = setTimeout(() => {
@@ -237,7 +257,6 @@ async function runAcp() {
       mode: agent.acp?.mode ?? null,
       onSpawn: (client) => {
         acpClient = client;
-        updateTask(id, { childPid: client.pid ?? null });
       },
       // Persist the session id the moment the server assigns it: even if the
       // run is killed mid-prompt, resume_task can still continue the session.
@@ -246,9 +265,13 @@ async function runAcp() {
     finish({ code: 0, result });
   } catch (error) {
     if (error.handshake && !canceled && !timedOut) {
-      // Nothing was prompted yet, so re-running through the exec adapter is
-      // safe. (For a resume task the exec CLI may not know the ACP session id;
-      // its error will say so.)
+      if (task.mode === 'resume') {
+        finish({
+          error: `ACP handshake failed while resuming: ${error.message}; exec fallback refused to avoid losing session context`,
+        });
+        return;
+      }
+      // A fresh task has no session context to preserve.
       logLine(`[acp] ${error.message} — falling back to exec protocol`);
       updateTask(id, { protocol: 'exec', fallbackFrom: 'acp' });
       acpClient = null;
@@ -283,8 +306,6 @@ function runExec() {
     return;
   }
 
-  updateTask(id, { childPid: child.pid ?? null });
-
   child.on('error', (spawnError) => {
     finish({ error: `failed to start ${task.binPath}: ${spawnError.message}` });
   });
@@ -294,7 +315,9 @@ function runExec() {
   });
 }
 
-if (protocol === 'acp' && agent.acp && Array.isArray(task.acpArgs)) {
+if (canceled) {
+  finish({ error: 'canceled by user' });
+} else if (protocol === 'acp' && agent.acp && Array.isArray(task.acpArgs)) {
   runAcp().catch((error) => finish({ error: `acp runner crashed: ${error.message}` }));
 } else {
   runExec();

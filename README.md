@@ -6,7 +6,7 @@
 
 支持六个目标 CLI：`codex`、`claude`（Claude Code CLI）、`kimi`（Kimi Code CLI）、`opencode`、`antigravity`（Google Antigravity CLI，`agy`）、`dsh`（DeepSeek Harness）。
 
-其中四家原生说 **ACP**（Agent Client Protocol）：bridge 作为 ACP client 驱动完整会话（`session/new` → `session/prompt`，进度走 `session/update`，续聊走 `session/load`/`session/resume`），权限请求由 bridge 自动批准。codex 没有原生 ACP，维持官方 `codex exec --json` headless 协议；claude 走 `claude -p --output-format json`。ACP 握手失败时自动降级到该家的 exec 一次性模式。多入口协作与额度调度的设计见 [docs/orchestration.md](docs/orchestration.md)。
+其中四家原生说 **ACP**（Agent Client Protocol）：bridge 作为 ACP client 驱动完整会话（`session/new` → `session/prompt`，进度走 `session/update`，续聊走 `session/load`/`session/resume`），权限请求由 bridge 自动批准。codex 没有原生 ACP，维持官方 `codex exec --json` headless 协议；claude 走 `claude -p --output-format json`。新任务的 ACP 握手失败时会自动降级到该家的 exec 一次性模式（续聊任务永不降级）。多入口协作与额度调度的设计见 [docs/orchestration.md](docs/orchestration.md)。
 
 插件同时适配**四个原生宿主**：**Claude Code / Claude Desktop**、**Codex CLI / Codex Desktop**、**Antigravity CLI / Antigravity Desktop**、**DeepSeek Harness (DSH) CLI / Desktop**。同一份代码、同一个 MCP server——装到哪边，哪边就能用全部八个工具委托其余五家 CLI（也可以委托宿主自己那一家的另一个进程）。任一宿主都能作为唯一入口完成拆解、路由、终审与集成。
 
@@ -23,19 +23,19 @@ cd agent-bridge
 | 做什么 | 落在哪 | 说明 |
 |---|---|---|
 | 注册 Claude 本地市场 | `claude plugin marketplace add <本目录>` | 市场名 `agent-bridge-local`，已存在就跳过；没装 `claude` CLI 只提示跳过，不影响另外三个宿主 |
-| 安装 Claude 插件 | `claude plugin install agent-bridge@agent-bridge-local`（用户级） | 插件直接**从本目录读取**，改完代码新会话即生效；MCP server 和技能由插件自带（`.mcp.json`、`skills/`），不再需要手工注册或复制 |
+| 安装 Claude 插件 | `claude plugin install agent-bridge@agent-bridge-local`（用户级） | 插件会被 Claude **复制**进 `~/.claude/plugins/cache/…`（与 Codex 一样，不是就地读取）；已安装时每次重跑 `./install.sh` 都会执行 `claude plugin update` 刷新缓存副本（重启宿主后生效，更新失败会回退卸装重装并明确告警）；MCP server 和技能由插件自带（`.mcp.json`、`skills/`），不再需要手工注册或复制 |
 | 注册 Codex 市场 | `codex plugin marketplace add <本目录>` | 读 `.agents/plugins/marketplace.json`；没装 codex CLI 就跳过 |
-| 安装 Codex 插件 | `codex plugin add agent-bridge@agent-bridge-local` | codex 会把插件**复制**进 `~/.codex/plugins/cache/…`（与 Claude 的就地读取不同），所以这一步每次重跑都会先卸再装，刷新缓存副本；清单在 `.codex-plugin/plugin.json`，MCP 声明在 `.mcp.codex.json`（codex 的 Agent Plugins 校验只接受 `./` 相对命令，且无人值守需要 `default_tools_approval_mode: "approve"`） |
+| 安装 Codex 插件 | `codex plugin add agent-bridge@agent-bridge-local` | codex 也会把插件**复制**进 `~/.codex/plugins/cache/…`（和 Claude 一样是缓存副本，不是就地读取），所以这一步每次重跑都会先卸再装，刷新缓存副本；清单在 `.codex-plugin/plugin.json`，MCP 声明在 `.mcp.codex.json`（codex 的 Agent Plugins 校验只接受 `./` 相对命令，且无人值守需要 `default_tools_approval_mode: "approve"`） |
 | 安装 Antigravity 插件 | `$AGY_CONFIG_DIR/plugins/agent-bridge/`（默认 `~/.gemini/config`） | 软链 `plugin.json`、`skills/`、`assets/`、`README.md`；用 node 生成 `mcp_config.json`，MCP 命令是 `/bin/sh` + **绝对路径**的 `bin/launch.sh`；不碰用户的 `config.json`；找到 `agy` 时再尽力执行 `agy plugin enable agent-bridge` |
 | 链接 DSH bundle | `$DSH_HOME/profiles/{desktop,web}/node_modules/agent-bridge` | 对已存在且有 `package.json` 的 profile，写入 `dependencies["agent-bridge"] = "link:<本目录>"`，并把 `agent-bridge` 追加进 `dsh.profile.bundles`（保留原有 bundle，2 空格缩进 + 末尾换行，临时文件 + rename 原子落盘） |
 | 链接 DSH 技能 | `$DSH_HOME/skills/agent-bridge` -> `<本目录>/skills/agent-bridge` | DSH 的文件系统技能加载器据此发现 `agent-bridge` 技能；`$DSH_HOME/skills` 不存在会创建 |
 
 Antigravity 的 MCP 声明由 node 做 JSON 编码，路径里有空格、引号或中文都不会坏；绝对路径保证 Antigravity Language Server 无论从哪个 CWD 启动都能拉起 bridge。DSH 则**不**调用 `dsh plugin --profile desktop add`——desktop profile 由 Electron 应用独占管理，CLI 变更会被拒绝（`profile "desktop" is managed exclusively by the Electron application`）。这里采用本地 bundle（如 `dsh-sidebar-quota-widget`）的标准做法：软链进 `node_modules` + 更新 `package.json`。
 
-旧版安装器留下的三样东西（用户级 MCP 注册、`~/.claude/plugins/agent-bridge/` 文件副本、`~/.claude/skills/agent-bridge/` 技能副本），更早手工接 codex 的两样（`~/.codex/config.toml` 里的 `[mcp_servers.agent-bridge]`、`~/.codex/agent-bridge/` 文件副本——同名会盖掉插件自带的 server），以及 Antigravity 里作为散装技能存在的 `$AGY_CONFIG_DIR/skills/agent-bridge`（插件已自带），都会被自动清掉。想保留就加 `--keep-legacy`。
+旧版安装器留下的三样东西（用户级 MCP 注册、`~/.claude/plugins/agent-bridge/` 文件副本、`~/.claude/skills/agent-bridge/` 技能副本），更早手工接 codex 的两样（`~/.codex/config.toml` 里的 `[mcp_servers.agent-bridge]`、`~/.codex/agent-bridge/` 文件副本——同名会盖掉插件自带的 server），以及 Antigravity 里作为散装技能存在的 `$AGY_CONFIG_DIR/skills/agent-bridge`（插件已自带），都会被自动清理：软链直接删，真实文件/目录一律**备份**成 `<路径>.bak.<时间戳>`（绝不 `rm -rf`），并提示手动确认。想保留就加 `--keep-legacy`。
 
-装完**自动跑一次全面自检**。不碰任务历史（`~/.agent-bridge`）。**已经在运行的会话继续用它启动时的那个 bridge 进程，
-新开一个会话才用上新版本；桌面版要重启才能在插件/MCP 界面里看到它。Codex 侧改了插件代码后要重跑 `./install.sh` 刷新缓存副本；Claude / Antigravity / DSH 直接读本目录，不用重装。**
+装完**自动跑一次全面自检**（`--strict` 可让自检失败时以非零退出码结束）。不碰任务历史（`~/.agent-bridge`）。**已经在运行的会话继续用它启动时的那个 bridge 进程，
+新开一个会话才用上新版本；桌面版要重启才能在插件/MCP 界面里看到它。Claude / Codex 侧改了插件代码后要重跑 `./install.sh` 刷新各自的缓存副本（Claude 还需重启宿主）；Antigravity / DSH 直接读本目录，不用重装。**
 
 ```bash
 ./install.sh --no-claude     # 跳过 Claude 插件
@@ -44,6 +44,7 @@ Antigravity 的 MCP 声明由 node 做 JSON 编码，路径里有空格、引号
 ./install.sh --no-dsh        # 跳过 DSH bundle 和技能链接
 ./install.sh --no-doctor     # 跳过自检
 ./install.sh --keep-legacy   # 保留旧安装器留下的文件副本和注册
+./install.sh --strict        # 自检失败时以非零退出码结束（默认只告警）
 ```
 
 接别的 MCP 客户端：command 填 `/bin/sh`，args 填 `["<插件目录>/bin/launch.sh"]`。
@@ -63,14 +64,14 @@ bridge.mjs ──spawn(detached)──► runner.mjs ──ACP(stdio JSON-RPC)�
 - **多宿主单入口**：四个宿主加载的是同一份 MCP server；任一宿主都能拆解、派活、取结果。宿主身份不影响目标 CLI 的选择。
 - **异步**：`delegate_task` 立刻返回 task_id，任务在独立进程组里跑，可多个并行。
 - **跨重启**：状态落盘，app 重开后照样取结果；runner 被强杀时状态自愈成 `interrupted`。
-- **可取消**：`cancel_task` 先走协议内 `session/cancel`，再向进程组发 SIGTERM 兜底，连带 agent 自己起的子进程一起收掉。
-- **可续聊**：ACP 任务走 `session/load`（或 `session/resume`）；`codex` 走 `codex exec resume`，`claude` 走 `--resume`。ACP 会话 id 在 `session/new` 响应时即落盘，中途被杀也能续。
+- **可取消**：`cancel_task` 先走协议内 `session/cancel`，给 ACP server 约 2 秒收尾（等 turn 落定或进程退出），再向进程组发 SIGTERM，约 2 秒后仍不退出则 SIGKILL，连带 agent 自己起的子进程一起收掉；被取消的任务以 `error: "canceled by user"` 结束。
+- **可续聊**：ACP 任务走 `session/load`（或 `session/resume`）；`codex` 走 `codex exec resume`，`claude` 走 `--resume`。ACP 握手失败时只有**新任务**会自动降级到 exec 一次性模式——**续聊任务永不降级**（dsh 没有 exec 续聊，强设 `AGENT_BRIDGE_PROTOCOL=exec` 会让 dsh 的 `resume_task` 直接报错）。ACP 会话 id 在 `session/new` 响应时即落盘，中途被杀也能续。
 - **可观测**：ACP 的 `session/update`（工具调用、计划、权限决定、usage）以结构化 JSON 行写进 stdout.log，`task_log` 实时可看；`stop_reason`/`usage`/`duration_ms` 落 task.json，`usage_report` 按 agent × 天/周聚合历史。
 - 零依赖：只用 Node 标准库，不需要 `npm install`。
 
 ## 前置要求
 
-Node.js 18+。六个 CLI 按需装，缺哪个自检会直接说。
+Node.js 18+（bridge 本体与安装脚本）。注意 DSH bundle 的 `cordis.patch.yml` 内嵌脚本用到 `process.getBuiltinModule`，需要 **Node ≥ 22.3** 的 DSH 运行时；纯用其它三个宿主不受此限。六个 CLI 按需装，缺哪个自检会直接说。
 
 | Agent | 二进制 | 登录 |
 |---|---|---|
@@ -108,7 +109,7 @@ node <插件目录>/server/doctor.mjs
 4. **系统代理**：解析 `scutil --proxy`，支持 HTTP / HTTPS / SOCKS 三种形态，连 `ExceptionsList` 里的例外域名一起带过来。
 5. **端口嗅探**：以上都没有时，先探常见端口（1087、7890/7891、1080、10808/10809、6152、8118、8888），再用 `lsof` 找 QuickQ / Clash / Surge 之类进程实际监听的端口——随机端口也找得到。
 
-前四层拿到的候选值都会**先做一次 TCP 存活校验**，连不上就跳过并记进 `detail`。没有这一步，代理客户端退出后残留在 launchd/env 里的死端口会压过后面所有正确来源，表现成「所有 CLI 都 ECONNREFUSED」。`AGENT_BRIDGE_VERIFY_PROXY=0` 可关掉校验（只在测试里用）。
+第 2～5 层拿到的候选值都会**先做一次 TCP 存活校验**，连不上就跳过并记进 `detail`。第 1 层 `AGENT_BRIDGE_PROXY` 是你显式给的，直接信任、不做校验。没有这一步，代理客户端退出后残留在 launchd/env 里的死端口会压过后面所有正确来源，表现成「所有 CLI 都 ECONNREFUSED」。`AGENT_BRIDGE_VERIFY_PROXY=0` 可关掉校验（只在测试里用）。
 
 同时做三件容易被忽略的事：
 
@@ -118,15 +119,9 @@ node <插件目录>/server/doctor.mjs
 
 如果系统只对外暴露 SOCKS，会如实报「HTTP-only 的 CLI 不会走它」，而不是假装成功。
 
-上面这套解决的是**每次 spawn 时现解析**的进程（agent-bridge 的 runner 就是），但有一类进程它管不到：**长驻进程的 env 在启动那一刻就固定了**。Antigravity 桌面端连同它的 `language_server`、以及 `agy` 的后台守护进程，都是只在第一次启动时拷一份代理值；QuickQ 一重启、端口一换，它们手里的端口就没人监听，表现成「模型请求全部超时，而浏览器一切正常」。重启应用能修，但每次 QuickQ 重启都要重启一次应用。
+上面这套解决的是**每次 spawn 时现解析**的进程（agent-bridge 的 runner 就是），但有一类进程它管不到：**长驻进程的 env 在启动那一刻就固定了**。Antigravity 桌面端连同它的 `language_server`、以及 `agy` 的后台守护进程，都是只在第一次启动时拷一份代理值；系统代理一换端口，它们手里的端口就没人监听，表现成「模型请求全部超时，而浏览器一切正常」。重启应用能修，但每次代理客户端重启都要跟着重启一次应用。
 
-所以本机装了**固定端口中转**（`~/Library/Application Support/AntigravityProxy/`，由 LaunchAgent 常驻并自愈）：
-
-- `proxy-relay.mjs` 监听 `127.0.0.1:18080`，**每条连接进来才去解析 QuickQ 的当前端口**（系统代理 → launchd → `lsof` 找 QuickQ 监听口，带存活校验），再转发；QuickQ 换端口、重启或退出都不影响这个地址（退出时转发自动退化为直连）。
-- `proxy-env.sh` 把 launchd 里的 `HTTP(S)_PROXY`（大小写都写）指向这个固定地址，并保证中转在跑；QuickQ 自己会往 launchd 写它当次的端口，脚本每分钟覆盖回来。
-- 于是任何时刻启动的进程拿到的都是一个**永远有效**的 URL，`proxy.mjs` 的 launchd 层也会直接采用它。
-
-切换地址后**已经在跑的应用**不会自己改 env，需要重启一次；之后 QuickQ 再怎么重启都不用管。
+更省事的办法是别让长驻进程依赖易变的端口：在代理客户端里开 **TUN/增强模式**（对系统全局生效，不依赖环境变量），或者让启动脚本把固定端口的本地中转写进 launchd 环境。无论哪种，**已经在跑的应用**都不会自己改 env，需要重启一次才生效。
 
 ## 工具
 
@@ -148,9 +143,9 @@ node <插件目录>/server/doctor.mjs
 
 全自动档位，无人值守。可以拿来审：
 
-| Agent | 主路径（ACP） | 降级路径（exec，握手失败时自动启用） |
+| Agent | 主路径（ACP） | 降级路径（exec，仅新任务握手失败时自动启用） |
 |---|---|---|
-| codex | —（无原生 ACP） | `codex exec [--skip-git-repo-check] --json --sandbox danger-full-access -o result.md [-m M] "<prompt>"`；续聊 `codex exec resume <thread_id> ...` |
+| codex | —（无原生 ACP） | `codex exec [--skip-git-repo-check] --json --sandbox danger-full-access -o result.md [-m M] "<prompt>"`；续聊 `codex exec resume <thread_id> --config sandbox_mode="danger-full-access" ...` |
 | claude | —（无原生 ACP） | `claude -p "<prompt>" --output-format json --dangerously-skip-permissions [--model M]`；续聊加 `--resume <session_id>` |
 | kimi | `kimi acp` → session/new →（set_mode yolo、set_config_option model）→ session/prompt | `kimi -p "<prompt>" --output-format stream-json [-m M]`；续聊加 `-S <session_id>` |
 | opencode | `opencode acp` → 同上（私有 server 进程，非共享后台服务） | `opencode run "<prompt>" --auto --format json [-m provider/model] [--agent NAME]`；续聊 `--session <ses_id>` |
@@ -167,8 +162,8 @@ claude 没有 ACP 入口，exec 结果是一个 JSON 对象：adapter 解析 `re
 `--resume <session_id>` 沿用同一个 Claude Code 会话，token 用量也随结果落盘。
 
 几处刻意的细节：codex 的 `--full-auto` 上游已废弃，改用 `--sandbox`；codex 在非 git 目录
-会拒绝运行，自动补 `--skip-git-repo-check`；`codex exec resume` 不接受 `--sandbox`，续聊走
-CLI 自己的沙箱配置；claude 在 `-p` 模式下必须带 `--dangerously-skip-permissions` 才无人值守；
+会拒绝运行，自动补 `--skip-git-repo-check`；`codex exec resume` 不接受 `--sandbox`，续聊改用
+`--config sandbox_mode="danger-full-access"` 保住全权沙箱（见「已知边界」）；claude 在 `-p` 模式下必须带 `--dangerously-skip-permissions` 才无人值守；
 agy 的 `--mode auto` 选的是 agent 执行模式而非审批开关，无人值守要靠
 `--dangerously-skip-permissions` + bridge 自动批准 `session/request_permission`。
 
@@ -203,7 +198,7 @@ CLI 子进程）发一次请求，确认子进程拿到的 `HTTPS_PROXY` 真的�
 
 ## 项目维护
 
-仓库托管于 GitHub：[lakii2982/agent-bridge](https://github.com/lakii2982/agent-bridge)。Claude、Antigravity、DSH 注册后直接从本地克隆目录读取，改完代码新开会话即生效；Codex 会把插件复制进缓存，改完要重跑 `./install.sh` 刷新。`./install.sh` 负责登记/修复注册、生成 Antigravity/DSH 的宿主清单与软链（以及清理旧安装器的遗留），不再是复制文件。
+仓库托管于 GitHub：[lakii2982/agent-bridge](https://github.com/lakii2982/agent-bridge)。Antigravity、DSH 注册后直接从本地克隆目录读取，改完代码新开会话即生效；Claude、Codex 会把插件复制进各自的缓存，改完要重跑 `./install.sh` 刷新（Claude 还需重启宿主）。`./install.sh` 负责登记/修复注册、刷新缓存副本、生成 Antigravity/DSH 的宿主清单与软链（以及清理旧安装器的遗留），不再是复制文件。
 
 ```
 .
@@ -212,7 +207,6 @@ CLI 子进程）发一次请求，确认子进程拿到的 `HTTPS_PROXY` 真的�
 ├── .codex-plugin/plugin.json     Codex 插件清单（skills / mcpServers 指针 + Desktop interface 元数据）
 ├── .agents/plugins/marketplace.json  Codex 市场清单（codex plugin marketplace add 读它）
 ├── plugin.json                   Antigravity 原生插件清单（版本号在这里）
-├── mcp_config.json               Antigravity MCP 声明模板（绝对 bin/launch.sh）
 ├── package.json                  DSH 原生 bundle 清单（dependencies + dsh.profile.bundles）
 ├── cordis.patch.yml              DSH profile 补丁（挂载 @deepseek-ai/dsh-mcp-client）
 ├── locale/{en,zh}.json           DSH 中英文界面文案
@@ -221,6 +215,7 @@ CLI 子进程）发一次请求，确认子进程拿到的 `HTTPS_PROXY` 真的�
 ├── .mcp.codex.json               Codex 侧 MCP 声明（./bin/launch.sh + cwd "."，工具预批准）
 ├── .claude/settings.json         只禁用一件事（见下文「在本目录开发时」）
 ├── bin/launch.sh                 MCP 入口：找到 node 后转给 bridge
+├── bin/find-node.sh              launch.sh 与 install.sh 共用的 node 探测
 ├── server/
 │   ├── bridge.mjs                MCP server（stdio）；VERSION 常量在这里
 │   ├── runner.mjs                每个任务一个进程：ACP 会话或 exec 一次性、落盘结果、握手失败降级
@@ -238,7 +233,7 @@ CLI 子进程）发一次请求，确认子进程拿到的 `HTTPS_PROXY` 真的�
 1. 改代码。
 2. `./test/run.sh` 全绿。
 3. `git commit`。
-4. 新开会话验证（Claude、Antigravity、DSH 插件直接从本目录读取，不用重装；Codex 侧要重跑 `./install.sh` 刷新缓存副本；`./install.sh` 对直接读取的三家只在注册损坏或清理遗留时才需要重跑）。
+4. 新开会话验证（Antigravity、DSH 插件直接从本目录读取，不用重装；Claude、Codex 侧要重跑 `./install.sh` 刷新缓存副本，Claude 还需重启宿主；`./install.sh` 对就地读取的两家只在注册损坏或清理遗留时才需要重跑）。
 
 发版时版本号六处一起改（`.claude-plugin/plugin.json`、`.claude-plugin/marketplace.json`、`.codex-plugin/plugin.json`、`plugin.json`、`package.json`、`server/bridge.mjs` 的 `VERSION`），`test/run.sh manifests` 会核对它们一致。在
 `CHANGELOG.md` 记一笔，打 `vX.Y.Z` 标签。`./install.sh` 的输出会写明装的是哪个版本、哪个提交、
@@ -275,7 +270,12 @@ CLI 子进程）发一次请求，确认子进程拿到的 `HTTPS_PROXY` 真的�
 - exec 降级路径的输出解析基于各家当前 headless 文档；厂商改格式时 `doctor` 会先报 flag
   漂移，解析类改动在 `adapters.mjs` 的 `parse()`。ACP 路径不依赖各家的输出格式，天然免疫
   这类漂移。
-- dsh 的 exec 降级（`dsh headless`）没有续聊能力；ACP 正常时续聊走 `session/resume`。
+- dsh 的 exec 降级（`dsh headless`）没有续聊能力；续聊必须走 ACP（`session/resume`）。
+  强设 `AGENT_BRIDGE_PROTOCOL=exec` 会让 dsh 的 `resume_task` 直接失败
+  （"requires ACP to resume a session"）。
+- codex 续聊用 `codex exec resume` 并带 `--config sandbox_mode="danger-full-access"`
+  保住全权沙箱（在 codex-cli 0.174.0 上验证通过）；更老的 codex 版本可能拒绝该
+  `--config` 覆盖，报参数错误时升级 codex 即可。
 
 ## License
 

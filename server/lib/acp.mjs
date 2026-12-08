@@ -18,7 +18,11 @@ import { spawn } from 'node:child_process';
 
 const HANDSHAKE_TIMEOUT_MS = 30000;
 const CONFIG_TIMEOUT_MS = 10000;
-const EXIT_GRACE_MS = 3000;
+// Shutdown is best-effort: the answer is already complete, so waiting seconds
+// for the server to exit only keeps the task visibly "running". Give it a short
+// window to flush a late usage_update, then escalate quickly.
+const EXIT_GRACE_MS = 500;
+const KILL_GRACE_MS = 500;
 
 export class AcpError extends Error {
   constructor(message, { handshake = false, partialText = null, sessionId = null } = {}) {
@@ -29,11 +33,12 @@ export class AcpError extends Error {
   }
 }
 
-function textOf(content) {
+/** Flatten ACP or exec message content into text. */
+export function textOf(content) {
   if (content == null) return '';
   if (typeof content === 'string') return content;
-  if (Array.isArray(content)) return content.map(textOf).filter(Boolean).join('');
-  if (typeof content === 'object') return content.text ?? '';
+  if (Array.isArray(content)) return content.map(textOf).join('');
+  if (typeof content === 'object') return textOf(content.text ?? content.content);
   return String(content);
 }
 
@@ -386,7 +391,7 @@ export class AcpClient {
     }
     if (!this.exited) {
       this.kill('SIGTERM');
-      const hard = Date.now() + 1500;
+      const hard = Date.now() + KILL_GRACE_MS;
       while (!this.exited && Date.now() < hard) {
         await new Promise((resolve) => setTimeout(resolve, 100));
       }

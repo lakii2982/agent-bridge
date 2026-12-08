@@ -92,8 +92,9 @@ agent-bridge 内。换宿主不改变可用的 worker 集合。再新增一家�
 - **无人值守**：bridge 自动批准所有 `session/request_permission`；kimi 额外
   `session/set_mode yolo`；agy 启动带 `--dangerously-skip-permissions`；claude 带
   `--dangerously-skip-permissions`。
-- **自动降级**：ACP 握手失败自动回退该家 exec 模式（task.json 记 `fallbackFrom`），
-  `AGENT_BRIDGE_PROTOCOL=exec` 可全局强制。
+- **自动降级（仅新任务）**：新任务的 ACP 握手失败会自动回退该家 exec 模式
+  （task.json 记 `fallbackFrom`）；续聊任务永不降级，dsh 没有 exec 续聊，
+  强设 `AGENT_BRIDGE_PROTOCOL=exec` 会让它的 `resume_task` 直接失败。
 - **可观测**：结构化进度（tool_call / plan / permission / usage）写进 stdout.log，
   `task_log` 实时可看；`stop_reason` 与 `usage` 入 task.json。
 - **可验证**：doctor 对四家 ACP 做真实握手（不耗 token），并对每家核对 CLI flag

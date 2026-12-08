@@ -66,13 +66,13 @@ ACP（Agent Client Protocol）是 Zed 发起、JetBrains 共同维护的开放�
 
 - 本机 codex-cli 0.172.0 没有任何 ACP 入口（`codex --help` / `codex exec --help` 均无）。
 - OpenAI 官方的 programmatic 接入就是现在的用法：`codex exec` + `--json`（JSONL 事件流：thread.started / item.* / turn.completed），文档见 [non-interactive (exec)](https://developers.openai.com/codex/noninteractive)。
--  ecosystem 共识也是「适配器补 ACP」：Zed 维护的 `zed-industries/codex-acp` 已标记 legacy，现由 [`agentclientprotocol/codex-acp`](https://github.com/zed-industries/codex-acp)（npm `@agentclientprotocol/codex-acp`）接续，构建在 Codex App Server 之上，Zed 出厂内置、ACP Registry 可装。
+-  ecosystem 共识也是「适配器补 ACP」：Zed 维护的 `zed-industries/codex-acp` 已标记 legacy，现由 [`agentclientprotocol/codex-acp`](https://github.com/agentclientprotocol/codex-acp)（npm `@agentclientprotocol/codex-acp`）接续，构建在 Codex App Server 之上，Zed 出厂内置、ACP Registry 可装。
 - 建议：**维持 `codex exec --json` 不动**（官方、零依赖、当前已稳定）；把「接 codex-acp 适配器」列为可选项，等它有明确收益（比如统一权限/续聊语义）再评估。第三方适配器会引入版本耦合（参考 zed#63999 这类 registry/适配器版本错配问题），不值得为统一而统一。
 
 ## 对 agent-bridge 的改造建议
 
 1. **runner 增加 ACP client 模式**：spawn `<cli> acp …` → `initialize` → `session/new {cwd}` → `session/prompt` → 收 `session/update` 直到 turn 结束；结果取最后的 agent_message。进程生命周期、任务目录、超时、取消（协议 cancel + SIGTERM 兜底）都不变。
-2. **adapters.mjs 收敛**：每家只剩「acp 启动参数 + 无人值守怎么开 + 模型/档位怎么设 + 已知怪癖」；parse()/buildRun()/buildResume() 的 4 套实现退役。exec 路径保留为 per-agent fallback（ACP 握手失败自动降级，doctor 里加一项 ACP 探测）。
+2. **adapters.mjs 收敛**：每家只剩「acp 启动参数 + 无人值守怎么开 + 模型/档位怎么设 + 已知怪癖」；parse()/buildRun()/buildResume() 的 4 套实现退役。exec 路径保留为 per-agent fallback（仅新任务的 ACP 握手失败自动降级；续聊任务不降级，doctor 里加一项 ACP 探测）。
 3. **权限统一**：bridge 在 `session/request_permission` 里自动批准（现在的语义就是 full-autonomy）；agy 用 `--dangerously-skip-permissions`，kimi 把 mode 设成 yolo/auto，opencode 自动响应权限请求。
 4. **续聊统一**：用 ACP 的 load/resume 能力替换四个私有 flag；task.json 里存 ACP sessionId（现在的 sessionId 字段语义不变，值换成 ACP 的）。
 5. **进度直播**：`session/update` 的工具调用/消息分块写进 stdout.log，`task_log` 从此拿到结构化进度（现有「已知边界：不做流式」可以改掉）。
