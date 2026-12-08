@@ -5,10 +5,11 @@
 // installed agent CLIs. It hands each job to a detached runner and reports
 // progress from the task store, so delegation survives host restarts.
 
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 import { AGENTS, AGENT_IDS, buildAcpLaunch, getAgent } from './adapters.mjs';
 import { childEnv, expandHome, hostPath, isGitRepo, which } from './lib/paths.mjs';
@@ -34,6 +35,8 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER = path.join(HERE, 'runner.mjs');
 const VERSION = '0.7.0';
 const MAX_RESULT_CHARS = 12000;
+const PROBE_TIMEOUT_MS = 5000;
+const execFileAsync = promisify(execFile);
 
 ensureDirs();
 // Resolve the outbound proxy before anything spawns a child.
@@ -57,19 +60,30 @@ function isAlive(pid) {
   }
 }
 
-function probeVersion(binPath) {
+// Async so a slow vendor CLI (or a broken one that never exits) cannot block
+// the stdio event loop: task_status/task_result/cancel_task keep answering
+// while the probes run. Callers run these concurrently.
+async function probeVersion(binPath) {
   try {
-    const out = execFileSync(binPath, ['--version'], {
-      timeout: 8000,
+    const { stdout } = await execFileAsync(binPath, ['--version'], {
+      timeout: PROBE_TIMEOUT_MS,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       env: childEnv(),
     });
-    const first = String(out).trim().split('\n').filter(Boolean)[0];
+    const first = String(stdout).trim().split('\n').filter(Boolean)[0];
     return first ? first.slice(0, 120) : null;
   } catch {
     return null;
   }
+}
+
+// Proxy URLs may embed credentials (`http://user:pass@host:port`). list_agents
+// is shown to the model and copied into logs, so strip the userinfo while
+// keeping the endpoint and the source that explains where it came from.
+function redactProxyText(value) {
+  if (value == null) return null;
+  return String(value).replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, '$1');
 }
 
 function quoteArg(arg) {
@@ -163,7 +177,7 @@ function sleep(ms) {
 // tool implementations
 // ---------------------------------------------------------------------------
 
-function toolListAgents(args = {}) {
+async function toolListAgents(args = {}) {
   const probe = args.probe === true;
   // Recent-history quota hints (last 7 days) straight from the task store.
   const hints = quotaHints({ days: 7 });
@@ -171,7 +185,7 @@ function toolListAgents(args = {}) {
     const agent = AGENTS[id];
     const binPath = which(agent.bin);
     const hint = hints[id] ?? null;
-    const entry = {
+    return {
       agent: id,
       label: agent.label,
       available: Boolean(binPath),
@@ -189,15 +203,24 @@ function toolListAgents(args = {}) {
         failed: hint?.failed ?? 0,
         failure_rate: hint?.failure_rate ?? null,
         usage: hint?.usage ?? null,
-        hint: hint?.hint ?? null,
+        // Zero-task agents need no prose; the numbers above already say it.
+        hint: hint?.tasks ? (hint.hint ?? null) : null,
       },
     };
-    if (binPath && probe) {
-      entry.version = probeVersion(binPath);
-      entry.auth = agent.authHint();
-    }
-    return entry;
   });
+
+  if (probe) {
+    // One hung CLI must not serialize the other five: probe concurrently and
+    // cap each probe at PROBE_TIMEOUT_MS.
+    await Promise.all(
+      agents
+        .filter((entry) => entry.available)
+        .map(async (entry) => {
+          entry.version = await probeVersion(entry.binary);
+          entry.auth = AGENTS[entry.agent].authHint();
+        }),
+    );
+  }
 
   return {
     host: {
@@ -209,9 +232,9 @@ function toolListAgents(args = {}) {
         const info = proxyInfo();
         return {
           source: info.source,
-          url: info.url,
-          socks: info.socks ?? null,
-          detail: info.detail,
+          url: redactProxyText(info.url),
+          socks: redactProxyText(info.socks ?? null),
+          detail: redactProxyText(info.detail),
           no_proxy: proxyInfo().env?.NO_PROXY ?? null,
         };
       })(),
@@ -274,6 +297,10 @@ function createTask({
   const protocol =
     process.env.AGENT_BRIDGE_PROTOCOL === 'exec' ? 'exec' : agent.protocol ?? 'exec';
 
+  // Only the codex adapter consumes ctx.inGitRepo (to add
+  // --skip-git-repo-check); probing git for every other agent is wasted work.
+  const inGitRepo = agentId === 'codex' ? isGitRepo(workCwd) : false;
+
   const ctx = {
     prompt: String(prompt),
     model: model || null,
@@ -281,7 +308,7 @@ function createTask({
     resultFile: paths.result,
     extraArgs: Array.isArray(extraArgs) ? extraArgs.map(String) : [],
     agentName: agentName || null,
-    inGitRepo: isGitRepo(workCwd),
+    inGitRepo,
     sessionId,
   };
 
@@ -330,7 +357,9 @@ function createTask({
     cwd: paths.dir,
     detached: true,
     stdio: 'ignore',
-    env: childEnv(),
+    // PATH is already resolved in this process; hand it to the detached runner
+    // so it (and every task it starts) skips its own login-shell spawn.
+    env: { ...childEnv(), AGENT_BRIDGE_HOST_PATH: hostPath() },
   });
   runner.unref();
 
@@ -401,8 +430,10 @@ function toolStatus(args = {}) {
       stderr_tail: live.stderrTail ?? null,
     };
     if (live.status !== 'running' && live.status !== 'starting') {
-      const result = readTextFile(taskPaths(live.id).result, { maxBytes: 2000 });
-      if (result) extra.result_preview = result.slice(0, 800);
+      // Show the same end of the answer that task_result returns; the first
+      // 800 chars are usually setup chatter, not the conclusion.
+      const result = tailFile(taskPaths(live.id).result, { maxBytes: 1600 });
+      if (result) extra.result_preview = result.slice(-800);
     }
     return { ...summarize(live), ...extra };
   }

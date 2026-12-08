@@ -56,11 +56,20 @@ export function basePath() {
  */
 export function hostPath() {
   if (cachedPath) return cachedPath;
+  // The bridge resolves PATH once (login shell + fallbacks) and hands the
+  // result to every detached runner. A runner is a brand-new process, so
+  // without this it would pay for its own login-shell spawn on every task.
+  const inherited = process.env.AGENT_BRIDGE_HOST_PATH;
+  if (inherited && inherited.includes('/')) {
+    cachedPath = inherited;
+    return cachedPath;
+  }
   let resolved = basePath();
   const shell = process.env.SHELL || '/bin/zsh';
   try {
-    // -l so shell profiles apply; -i so PATH additions in .zshrc land.
-    const out = execFileSync(shell, ['-ilc', 'printf "%s" "$PATH"'], {
+    // -l so login profiles apply; non-interactive so rc side effects (prompts,
+    // aliases, slow plugins) do not run just to read PATH.
+    const out = execFileSync(shell, ['-lc', 'printf "%s" "$PATH"'], {
       timeout: 6000,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],

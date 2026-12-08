@@ -1,9 +1,10 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { getAgent } from '../server/adapters.mjs';
+import { taskIdTooOld } from '../server/lib/usage.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN = path.resolve(HERE, '..');
@@ -22,6 +23,22 @@ try {
 }
 if (fs.realpathSync(CLAUDE_MOCK) !== mockCli) throw new Error(`Unexpected Claude binary at ${CLAUDE_MOCK}`);
 fs.accessSync(CLAUDE_MOCK, fs.constants.X_OK);
+
+// Shadow git so the suite can observe which delegations run a repo check. The
+// wrapper answers "not a repository", matching PROJ.
+const GIT_LOG = path.join(ROOT, 'git-called.log');
+fs.writeFileSync(
+  path.join(MOCK_BIN, 'git'),
+  `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(GIT_LOG)}\nexit 1\n`,
+  { mode: 0o755 },
+);
+const gitCalls = () => {
+  try {
+    return fs.readFileSync(GIT_LOG, 'utf8').trim().split('\n').filter(Boolean);
+  } catch {
+    return [];
+  }
+};
 
 const env = {
   ...process.env,
@@ -91,6 +108,70 @@ function readTaskJson(id) {
   return JSON.parse(fs.readFileSync(path.join(ROOT, 'state/tasks', id, 'task.json'), 'utf8'));
 }
 
+// Secondary bridge process for tests that need a different environment than the
+// main harness (slow version probes, a fake login shell, a forced proxy).
+function connectBridge(extraEnv = {}) {
+  const proc = spawn(process.execPath, [BRIDGE], {
+    env: { ...env, ...extraEnv },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let out = '';
+  const pending = new Map();
+  let id = 0;
+  proc.stdout.on('data', (d) => {
+    out += String(d);
+    let i;
+    while ((i = out.indexOf('\n')) >= 0) {
+      const line = out.slice(0, i).trim();
+      out = out.slice(i + 1);
+      if (!line) continue;
+      let msg;
+      try { msg = JSON.parse(line); } catch { continue; }
+      const waiter = pending.get(msg.id);
+      if (waiter) { pending.delete(msg.id); waiter(msg); }
+    }
+  });
+  proc.stderr.on('data', () => {});
+  const rpc = (method, params) => {
+    const requestId = ++id;
+    proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: requestId, method, params }) + '\n');
+    return new Promise((resolve, reject) => {
+      pending.set(requestId, resolve);
+      setTimeout(() => {
+        if (pending.has(requestId)) {
+          pending.delete(requestId);
+          reject(new Error(`timeout: ${method}`));
+        }
+      }, 60000);
+    });
+  };
+  const callTool = async (name, args = {}) => {
+    const res = await rpc('tools/call', { name, arguments: args });
+    const text = res.result?.content?.[0]?.text ?? '';
+    let payload;
+    try { payload = JSON.parse(text); } catch { payload = { raw: text }; }
+    return { isError: Boolean(res.result?.isError), payload, text };
+  };
+  return {
+    rpc,
+    tool: callTool,
+    close() {
+      try { proc.stdin.end(); } catch {}
+      try { proc.kill('SIGTERM'); } catch {}
+    },
+  };
+}
+
+async function waitDoneOn(bridge, taskId, ms = 25000) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    const { payload } = await bridge.tool('task_status', { task_id: taskId });
+    if (!['running', 'starting'].includes(payload.status)) return payload;
+    await sleep(300);
+  }
+  throw new Error(`task ${taskId} did not finish in ${ms}ms`);
+}
+
 try {
   console.log('\n[1] MCP handshake');
   const init = await rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
@@ -123,10 +204,58 @@ try {
   const claudeEntry = agents.payload.agents.find((a) => a.agent === 'claude');
   check(claudeEntry?.binary === CLAUDE_MOCK && claudeEntry.version === '2.1.337 (Claude Code)', 'claude binary and version discovered', claudeEntry);
   check(claudeEntry?.protocol === 'exec', 'claude reports the exec wire', claudeEntry);
+  check(
+    agents.payload.agents.every((a) => a.quota_hint.tasks === 0),
+    'empty task store yields zero quota tasks',
+    agents.payload.agents.map((a) => [a.agent, a.quota_hint.tasks]),
+  );
+  check(
+    agents.payload.agents.every((a) => a.quota_hint.hint === null),
+    'zero-task agents have no hint noise',
+    agents.payload.agents.map((a) => [a.agent, a.quota_hint.hint]),
+  );
+
+  console.log('\n[2b] list_agents probes concurrently and redacts proxy credentials');
+  const slowBin = path.join(ROOT, 'slowbin');
+  fs.mkdirSync(slowBin, { recursive: true });
+  // codex never answers --version in time; kimi answers after 2s. Sequential
+  // probing would take 7s+, concurrent probing is bounded by the 5s timeout.
+  fs.writeFileSync(path.join(slowBin, 'codex'), '#!/bin/sh\nexec sleep 7\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(slowBin, 'kimi'), "#!/bin/sh\nsleep 2\necho 'kimi 1.0-slow'\n", { mode: 0o755 });
+  const probeBridge = connectBridge({
+    PATH: `${slowBin}:${env.PATH}`,
+    AGENT_BRIDGE_PROXY: 'http://alice:s3cret@127.0.0.1:9',
+  });
+  try {
+    await probeBridge.rpc('initialize', { protocolVersion: '2024-11-05' });
+    const probeStart = Date.now();
+    const probed = await probeBridge.tool('list_agents', { probe: true });
+    const probeElapsed = Date.now() - probeStart;
+    const slowCodex = probed.payload.agents.find((a) => a.agent === 'codex');
+    const slowKimi = probed.payload.agents.find((a) => a.agent === 'kimi');
+    check(probeElapsed < 8000, `version probes run concurrently and time out per agent (${probeElapsed}ms)`, probeElapsed);
+    check(slowKimi?.version === 'kimi 1.0-slow', 'slow probe still captures its version', slowKimi);
+    check(slowCodex?.version == null, 'agent stuck past the 5s probe timeout gets no version', slowCodex);
+    const forcedProxy = probed.payload.host.proxy;
+    check(forcedProxy.source === 'AGENT_BRIDGE_PROXY', 'forced proxy source is preserved', forcedProxy);
+    check(forcedProxy.url === 'http://127.0.0.1:9', 'proxy URL credentials are redacted', forcedProxy.url);
+    check(
+      !String(forcedProxy.detail).includes('s3cret') && !String(forcedProxy.detail).includes('alice'),
+      'proxy detail credentials are redacted',
+      forcedProxy.detail,
+    );
+  } finally {
+    probeBridge.close();
+  }
 
   console.log('\n[3] codex (exec): delegate -> result -> resume');
   const codexTask = await tool('delegate_task', { agent: 'codex', prompt: 'refactor the parser', cwd: PROJ, title: 'codex job' });
   check(!codexTask.isError, 'delegate_task succeeds', codexTask.payload);
+  check(
+    gitCalls().some((line) => line.includes('rev-parse')),
+    'codex delegation checks whether the cwd is a git repo',
+    gitCalls(),
+  );
   const codexId = codexTask.payload.task_id;
   check(Boolean(codexId), 'returns a task id');
   const codexDone = await waitDone(codexId);
@@ -154,11 +283,13 @@ try {
   );
 
   console.log('\n[4] claude (exec): JSON result, stream-json resume, and CLI error');
+  fs.rmSync(GIT_LOG, { force: true });
   const claudeTask = await tool('delegate_task', {
     agent: 'claude', prompt: 'review the parser', cwd: PROJ, model: 'sonnet',
     agent_name: 'reviewer', extra_args: ['--effort', 'medium'],
   });
   check(!claudeTask.isError, 'claude delegation accepted', claudeTask.payload);
+  check(gitCalls().length === 0, 'non-codex delegation skips the git repo check', gitCalls());
   const claudeId = claudeTask.payload.task_id;
   const claudeDone = await waitDone(claudeId);
   check(claudeDone.status === 'succeeded' && claudeDone.protocol === 'exec', 'claude task succeeded over exec', claudeDone);
@@ -475,6 +606,107 @@ try {
   const codexQuota = agentsQuota.payload.agents.find((a) => a.agent === 'codex');
   check(codexQuota?.quota_hint?.tasks === 5 && codexQuota?.quota_hint?.usage?.total === 2030, 'list_agents carries the 7-day quota hint', codexQuota?.quota_hint);
   check(typeof codexQuota?.quota_hint?.failure_rate === 'number', 'quota hint exposes failure rate', codexQuota?.quota_hint);
+
+  console.log('\n[12] task-store window filtering (timestamped ids) and result preview tail');
+  const stampFor = (ms) => new Date(ms).toISOString().replace(/[-:T]/g, '').slice(0, 14);
+  const oldCreated = Date.now() - 30 * 86400000;
+  const oldStampId = `t_${stampFor(oldCreated)}_a1b2c3`;
+  seedTask(oldStampId, {
+    agent: 'dsh', createdAt: new Date(oldCreated).toISOString(), usage: { totalTokens: 999999 },
+  });
+  // Seeded/legacy ids have no timestamp: they must never be skipped by the
+  // fast path even though their id does not match t_YYYYMMDDHHMMSS_hex.
+  seedTask('t_legacy_no_ts', { agent: 'kimi', usage: { totalTokens: 11 } });
+  check(taskIdTooOld(oldStampId, Date.now() - 86400000) === true, 'old timestamped id is outside the window');
+  check(taskIdTooOld('t_legacy_no_ts', Date.now() - 86400000) === false, 'unparseable ids are never filtered');
+
+  const repWindow = await tool('usage_report', {});
+  const dshWindow = repWindow.payload.agents.find((a) => a.agent === 'dsh');
+  check(dshWindow?.usage?.total === 34006, '30-day-old stamped task is not read for the 7-day report', dshWindow?.usage);
+  const kimiWindow = repWindow.payload.agents.find((a) => a.agent === 'kimi');
+  check(kimiWindow?.tasks === 6, 'legacy id without a timestamp is still aggregated', kimiWindow?.tasks);
+
+  const repWide = await tool('usage_report', { days: 60 });
+  const dshWide = repWide.payload.agents.find((a) => a.agent === 'dsh');
+  check(dshWide?.usage?.total === 34006 + 999999, 'a 60-day window reads the old stamped task again', dshWide?.usage);
+
+  const previewHead = 'HEAD-OF-ANSWER-MARKER';
+  const previewTail = 'TAIL-OF-ANSWER-MARKER';
+  const previewLines = [`${previewHead}-start`];
+  for (let i = 0; i < 200; i++) previewLines.push(`answer line ${i} ${'x'.repeat(20)}`);
+  previewLines.push(previewTail);
+  seedTask('t_preview_tail', { agent: 'codex' });
+  fs.writeFileSync(
+    path.join(ROOT, 'state/tasks', 't_preview_tail', 'result.md'),
+    `${previewLines.join('\n')}\n`,
+  );
+  const preview = await tool('task_status', { task_id: 't_preview_tail' });
+  check(preview.payload.result_preview?.trimEnd().endsWith(previewTail), 'task_status preview shows the tail of the answer', preview.payload.result_preview);
+  check(!preview.payload.result_preview?.includes(previewHead), 'task_status preview does not show the head', preview.payload.result_preview);
+  check((preview.payload.result_preview?.length ?? 0) <= 800, 'task_status preview stays within 800 chars', preview.payload.result_preview?.length);
+
+  console.log('\n[13] runner reuses the bridge-resolved PATH (one login shell per bridge)');
+  const shellLog = path.join(ROOT, 'shell-called.log');
+  const fakeShell = path.join(ROOT, 'fake-shell.sh');
+  fs.writeFileSync(
+    fakeShell,
+    [
+      '#!/bin/sh',
+      `printf '%s\\n' "$*" >> ${JSON.stringify(shellLog)}`,
+      `printf '%s' ${JSON.stringify(`${MOCK_BIN}:${process.env.PATH}`)}`,
+      '',
+    ].join('\n'),
+    { mode: 0o755 },
+  );
+  fs.rmSync(shellLog, { force: true });
+  const pathBridge = connectBridge({ SHELL: fakeShell });
+  try {
+    await pathBridge.rpc('initialize', { protocolVersion: '2024-11-05' });
+    const pathTask = await pathBridge.tool('delegate_task', { agent: 'codex', prompt: 'path probe', cwd: PROJ });
+    check(!pathTask.isError, 'delegation works with a custom login shell', pathTask.payload);
+    const pathDone = await waitDoneOn(pathBridge, pathTask.payload.task_id);
+    check(pathDone.status === 'succeeded', `task succeeded with the inherited PATH (${pathDone.status})`, pathDone);
+    const shellCalls = fs.readFileSync(shellLog, 'utf8').trim().split('\n').filter(Boolean);
+    check(shellCalls.length === 1, `runner does not spawn its own login shell (${shellCalls.length} call(s))`, shellCalls);
+    check(shellCalls[0]?.startsWith('-lc '), 'PATH resolver uses login non-interactive (-lc), not -ilc', shellCalls[0]);
+  } finally {
+    pathBridge.close();
+  }
+
+  console.log('\n[14] doctor runs probes concurrently and reports deterministically');
+  const doctorEnv = {
+    ...env,
+    AGENT_BRIDGE_PROXY: 'off',
+    AGENT_BRIDGE_LAUNCHD: '0',
+  };
+  const runDoctor = () =>
+    spawnSync(process.execPath, [path.join(PLUGIN, 'server', 'doctor.mjs'), '--offline', '--json'], {
+      env: doctorEnv,
+      encoding: 'utf8',
+      timeout: 60000,
+    });
+  const docA = runDoctor();
+  const docB = runDoctor();
+  check(docA.status === 0, 'doctor exits 0 with the mock agents', { status: docA.status, stderr: docA.stderr?.slice(0, 400) });
+  let parsedA = null;
+  let parsedB = null;
+  try { parsedA = JSON.parse(docA.stdout); } catch {}
+  try { parsedB = JSON.parse(docB.stdout); } catch {}
+  check(
+    parsedA?.ok === true && Array.isArray(parsedA.results) && Array.isArray(parsedA.notes),
+    'doctor --json keeps its shape',
+    docA.stdout?.slice(0, 400),
+  );
+  check(
+    Boolean(parsedA) && JSON.stringify(parsedA.results) === JSON.stringify(parsedB?.results),
+    'doctor output is deterministic across runs',
+    { a: parsedA?.results?.length, b: parsedB?.results?.length },
+  );
+  check(
+    parsedA?.results?.some((r) => r.area === 'agents' && r.status === 'ok'),
+    'doctor reports the agent probe aggregate',
+    parsedA?.results?.filter((r) => r.area === 'agents'),
+  );
 
   console.log(`\n=== ${pass} passed, ${fail} failed ===`);
 } catch (error) {
