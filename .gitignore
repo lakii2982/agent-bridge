@@ -3,6 +3,7 @@
 
 # Dependencies and build output (the plugin itself has none)
 node_modules/
+package-lock.json
 *.log
 
 # Per-machine Claude Code settings & local worktrees

@@ -15,6 +15,8 @@
 // it through another protocol.
 
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 
 const HANDSHAKE_TIMEOUT_MS = 30000;
 const CONFIG_TIMEOUT_MS = 10000;
@@ -54,10 +56,15 @@ export class AcpClient {
     this.pid = null;
     this.sessionId = null;
     this.agentCapabilities = {};
+    this.promptCapabilities = {};
     this.configOptions = [];
     this.modes = null;
     this.answer = '';
     this.usage = null;
+    this.modelRequested = null;
+    this.modelApplied = null;
+    this.modelVerified = false;
+    this.modeApplied = null;
     this.loading = false;
     this.promptStarted = false;
     this.replayedChunks = 0;
@@ -220,7 +227,11 @@ export class AcpClient {
       return;
     }
     if (kind === 'usage_update' || update.usage) {
-      this.usage = update.usage ?? update;
+      // Vendors may split usage across updates: e.g. billed input/output first,
+      // then a context-window update after the turn response. Merge instead of
+      // replacing so a late context update cannot erase the billing figures.
+      const next = update.usage ?? update;
+      this.usage = { ...(this.usage ?? {}), ...next };
       this.log(JSON.stringify({ acp: 'usage', usage: this.usage }));
       return;
     }
@@ -268,6 +279,7 @@ export class AcpClient {
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
     }, { timeoutMs: HANDSHAKE_TIMEOUT_MS, handshake: true });
     this.agentCapabilities = result.agentCapabilities ?? {};
+    this.promptCapabilities = this.agentCapabilities.promptCapabilities ?? {};
     this.notify('initialized', {});
     return result;
   }
@@ -284,14 +296,15 @@ export class AcpClient {
         throw new AcpError('server supports neither session/load nor session/resume', { handshake: true });
       }
       this.loading = true;
+      let loaded = {};
       try {
         if (canLoad) {
-          await this.request('session/load', { sessionId, cwd, mcpServers: [] }, {
+          loaded = await this.request('session/load', { sessionId, cwd, mcpServers: [] }, {
             timeoutMs: HANDSHAKE_TIMEOUT_MS,
             handshake: true,
           });
         } else {
-          await this.request('session/resume', { sessionId, cwd, mcpServers: [] }, {
+          loaded = await this.request('session/resume', { sessionId, cwd, mcpServers: [] }, {
             timeoutMs: HANDSHAKE_TIMEOUT_MS,
             handshake: true,
           });
@@ -300,6 +313,11 @@ export class AcpClient {
         this.loading = false;
       }
       this.sessionId = sessionId;
+      // A resume response may carry the session's current configOptions/modes.
+      // Capture them so model and mode selection behave the same as a fresh
+      // session; servers that omit them simply keep the previous values.
+      if (Array.isArray(loaded?.configOptions)) this.configOptions = loaded.configOptions;
+      if (loaded?.modes) this.modes = loaded.modes;
       if (this.replayedChunks > 0) this.log(`[acp] session/load replayed ${this.replayedChunks} history chunk(s)`);
       return sessionId;
     }
@@ -314,16 +332,51 @@ export class AcpClient {
     return this.sessionId;
   }
 
-  /** Best-effort mode + model selection; failures are logged, never fatal. */
-  async configure({ model = null, mode = null } = {}) {
-    if (mode && this.modes?.availableModes?.some((m) => m.id === mode)) {
-      try {
-        await this.request('session/set_mode', { sessionId: this.sessionId, modeId: mode }, { timeoutMs: CONFIG_TIMEOUT_MS });
-        this.log(`[acp] mode set to ${mode}`);
-      } catch (error) {
-        this.log(`[acp] set_mode ${mode} failed (continuing): ${error.message}`);
+  /**
+   * Mode + model selection.
+   *
+   * `strictMode` is used for read-only tasks: if the required mode cannot be
+   * proven/applied, the task must fail rather than silently run full-access.
+   *
+   * A model that is not in an advertised list is a hard error: silently falling
+   * back to the vendor default makes the caller believe it ran a different
+   * model than it did.
+   */
+  async configure({ model = null, mode = null, strictMode = false } = {}) {
+    this.modelRequested = model ?? null;
+    this.modelApplied = null;
+    this.modelVerified = false;
+    this.modeApplied = null;
+
+    if (mode) {
+      const offered = this.modes?.availableModes;
+      const canTry = !Array.isArray(offered) || offered.some((m) => m.id === mode);
+      if (!canTry) {
+        const names = offered.map((m) => m.id).join(', ');
+        if (strictMode) {
+          throw new AcpError(
+            `read-only requires session mode "${mode}", but the server offers: ${names || '(none)'}`,
+            { handshake: false, sessionId: this.sessionId },
+          );
+        }
+        this.log(`[acp] mode ${mode} not offered (have: ${names || 'none'}); using server default`);
+      } else {
+        try {
+          await this.request('session/set_mode', { sessionId: this.sessionId, modeId: mode }, { timeoutMs: CONFIG_TIMEOUT_MS });
+          this.modeApplied = mode;
+          this.log(`[acp] mode set to ${mode}`);
+        } catch (error) {
+          if (strictMode) {
+            throw new AcpError(`could not apply required read-only mode "${mode}": ${error.message}`, {
+              handshake: false,
+              sessionId: this.sessionId,
+            });
+          }
+          this.log(`[acp] set_mode ${mode} failed (continuing): ${error.message}`);
+        }
       }
     }
+
     if (model) {
       const option = this.configOptions.find((o) => o.category === 'model' || o.id === 'model');
       const choices = Array.isArray(option?.options) ? option.options : [];
@@ -333,11 +386,26 @@ export class AcpClient {
         choices.find((c) => String(c.name ?? '').toLowerCase() === needle) ??
         choices.find((c) => String(c.value ?? '').toLowerCase().includes(needle)) ??
         choices.find((c) => String(c.name ?? '').toLowerCase().includes(needle));
+      if (choices.length && !match) {
+        const names = choices.slice(0, 12).map((c) => c.value ?? c.name).join(', ');
+        throw new AcpError(
+          `model "${model}" is not offered by this agent. Available: ${names}${choices.length > 12 ? ', …' : ''}`,
+          { handshake: false, sessionId: this.sessionId },
+        );
+      }
       const value = match?.value ?? model;
       try {
         await this.request('session/set_config_option', { sessionId: this.sessionId, configId: option?.id ?? 'model', value }, { timeoutMs: CONFIG_TIMEOUT_MS });
+        this.modelApplied = value;
+        this.modelVerified = Boolean(match);
         this.log(`[acp] model set to ${value}${match ? '' : ' (unverified value)'}`);
       } catch (error) {
+        if (choices.length) {
+          throw new AcpError(`could not apply model "${model}": ${error.message}`, {
+            handshake: false,
+            sessionId: this.sessionId,
+          });
+        }
         this.log(`[acp] set model failed (continuing with server default): ${error.message}`);
       }
     }
@@ -345,12 +413,40 @@ export class AcpClient {
 
   /** Send the prompt and wait for the turn to finish. No client-side timeout:
    *  the runner's task timeout owns the clock and kills the process group. */
-  async prompt(text) {
+  async prompt(text, images = []) {
+    if (images.length && !this.promptCapabilities.image) {
+      throw new AcpError('this agent does not advertise image prompt support', {
+        handshake: false,
+        sessionId: this.sessionId,
+      });
+    }
+    const content = [{ type: 'text', text }];
+    for (const file of images) {
+      let data;
+      try {
+        data = fs.readFileSync(file).toString('base64');
+      } catch (error) {
+        throw new AcpError(`could not read image ${file}: ${error.message}`, {
+          handshake: false,
+          sessionId: this.sessionId,
+        });
+      }
+      const ext = path.extname(file).toLowerCase();
+      const mimeType = ext === '.png'
+        ? 'image/png'
+        : ext === '.gif'
+          ? 'image/gif'
+          : ext === '.webp'
+            ? 'image/webp'
+            : 'image/jpeg';
+      content.push({ type: 'image', data, mimeType });
+    }
     this.promptStarted = true;
     this.answer = '';
+    if (images.length) this.log(`[acp] prompt carries ${images.length} image(s)`);
     const result = await this.request('session/prompt', {
       sessionId: this.sessionId,
-      prompt: [{ type: 'text', text }],
+      prompt: content,
     });
     return {
       text: this.answer,
@@ -406,7 +502,7 @@ export class AcpClient {
  */
 export async function runAcpTask({
   binPath, args, cwd, env, stderrFd, log,
-  prompt, sessionId = null, model = null, mode = null,
+  prompt, images = [], sessionId = null, model = null, mode = null, strictMode = false,
   onSpawn = null, onSessionId = null,
 }) {
   const client = new AcpClient({ binPath, args, cwd, env, stderrFd, log });
@@ -418,8 +514,8 @@ export async function runAcpTask({
     log(`[acp] connected: ${info.name ?? 'unknown agent'} ${info.version ?? ''}`.trim());
     const sid = await client.openSession({ cwd, sessionId });
     onSessionId?.(sid);
-    await client.configure({ model, mode });
-    return await client.prompt(prompt);
+    await client.configure({ model, mode, strictMode });
+    return await client.prompt(prompt, images);
   } finally {
     await client.close();
   }

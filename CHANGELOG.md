@@ -2,11 +2,116 @@
 
 记录每个版本的改动，新的在最上面。版本号写在 `.claude-plugin/plugin.json`、`.claude-plugin/marketplace.json`、`.codex-plugin/plugin.json`、`plugin.json`、`package.json` 和 `server/bridge.mjs` 的 `VERSION`，发版时一起改（`test/run.sh manifests` 会核对）并打 `vX.Y.Z` 标签。
 
+## [0.8.0] - 2026-12-11
+
+### 修复（正确性与安全）
+
+- **终态不可变**：新增 `transitionTask` compare-and-set。`createTask` 的
+  `starting → running` 只在任务仍为 `starting` 时生效，runner 抢先写下的
+  `succeeded/failed/canceled` 不会再被迟到的 `running` 覆盖；终态任务不会被
+  `liveStatus` 误判为 `interrupted`。
+- **取消前校验进程身份**：`cancel_task` 先 reconcile，再用 `ps lstart` 校验
+  `runnerPid` 仍是任务创建时启动的那个进程；PID 复用或 runner 已死时只标记
+  canceled，不向可能已被复用的进程组发信号。`liveStatus` 的 liveness 判断同样校验身份。
+- **孤儿进程组回收**：runner 记录 `childPid/childPgid/childStartedAt`；runner 被
+  强杀后，bridge 在 reconcile 时向可确认身份的 detached CLI 进程组发 SIGTERM，
+  2 秒后 SIGKILL，避免「任务显示 interrupted、agent 还在改文件」。
+- **ACP stopReason 语义**：只有 `end_turn`（或无 stopReason 的 exec 成功）判成功；
+  `refusal/refused/max_tokens/max_turn_requests` 判失败，`cancelled` 判 canceled，
+  未知值判失败并保留 stopReason——被截断/拒答的 turn 不再被报告为成功。
+- **ACP resume 恢复配置**：`session/load` / `session/resume` 响应里的
+  configOptions/modes 会被读取；续聊的 model 重新匹配并下发，kimi 的 `plan/yolo`
+  模式也会重新设置。模型列表非空但匹配不到时任务失败，不再静默使用默认模型。
+- **runner 异常状态可诊断**：任务落盘 `failure_kind`（auth / rate_limit / quota /
+  network / model / capability / protocol / cli_missing / parse / canceled /
+  timeout / interrupted / unknown），`task_result`、`task_status`、`usage_report`
+  均可见。
+- **usage 迟到更新不再覆盖计费数据**：ACP usage_update 改为合并；dsh/kimi 在
+  turn 响应后补发的上下文占用不会抹掉先前的 input/output。
+- **上下文占用不再冒充计费 token**：`normalizeUsage` 把 `used`/`context_used`
+  放进独立的 `context` 字段；`usage_report` 单列 `context_usage`，`recent_usage`
+  的 token 提示只基于计费字段。计数类字段同时接受数字与数字字符串。
+- **大结果读取修正**：`tailFile` 原先会丢弃“起始于窗口内某一行”的前半行；
+  当结果是一条超过窗口大小的单行时，唯一换行在末尾，整段会被切成空串。
+  现在只有确认后面还有完整行时才丢弃半行，4 MB 上限能如实返回尾部并标记
+  `truncated`。
+- **doctor 代理凭据脱敏**：doctor 与 `list_agents` 共用 `redactProxyText`，
+  打印 `AGENT_BRIDGE_PROXY` 时不再泄露 userinfo。
+
+### 新增
+
+- **`permission: "read-only"`**：codex → `--sandbox read-only`，claude →
+  `--permission-mode plan`，ACP agent → `plan` 会话模式。服务端不提供 plan 时
+  任务直接失败；只读任务也不会降级到无只读能力的 exec 路径。
+- **`worktree: true`**：从 `cwd` 的 git 仓库创建 detached worktree，任务在其中
+  运行；源仓库保持干净，worktree 留给用户检查/合并。
+- **并发上限**：`AGENT_BRIDGE_MAX_CONCURRENCY`（默认 4，0 = 不限）按 agent 限制
+  同时运行的任务；超限返回可操作错误，避免一次 fan-out 打爆单家额度。
+- **图片附件**：`delegate_task`/`resume_task` 新增 `images`（绝对路径，png/jpg/webp/gif，
+  单张 ≤20 MB）。codex 走 `--image`；kimi / antigravity / opencode 走 ACP image
+  content block，并在 initialize 的 `promptCapabilities.image` 为 false 时失败。
+  claude 的 `-p` 文本路径与 dsh 不支持附件，直接拒绝；ACP 握手失败时若带图也不会
+  降级到无法附加图片的 exec 路径。
+- **`cleanup_tasks` 工具**：按保留期删除任务目录、worktree 与 per-task scratch；
+  默认 dry-run，running 任务与损坏的 task.json 永不删除。有未提交改动的 worktree
+  默认保留（连同 task 目录），只有 `force_worktrees:true` 才强制删除；
+  `AGENT_BRIDGE_RETENTION_DAYS` 自动清理会跳过所有 worktree 任务。
+- **`recent_usage`**：`list_agents` 的诚实命名（`quota_hint` 保留为兼容别名），
+  明确标注 `kind: "task-history"`；补充 `top_failure_kind` 与 `context_usage`。
+- **`uninstall.sh`**：可逆移除四个宿主的插件注册与软链，不动 `~/.agent-bridge/tasks`。
+- **分页**：`task_status` 支持 `limit`/`offset`（默认 20，最大 200）。
+- **安装器 Node 版本检查**：拒绝 Node < 18，并在 < 22.3 时明确提示 DSH bundle
+  需要更新 Node。
+
+### 变更
+
+- **长 prompt 走 stdin**：codex 用 `codex exec ... -`，claude 用无位置参数的
+  `claude -p`；prompt 不再出现在 argv/`ps`，也不再受单参数长度限制。其余 exec
+  agent 仍走 argv，但会按 `AGENT_BRIDGE_MAX_ARGV_BYTES`（默认 96 KB）预检并给出
+  可操作错误。
+- **resume 继承上下文**：`resume_task` 默认继承父任务的 `agent_name`、`extra_args`、
+  `timeout`、`permission`，并允许显式覆盖；task.json 现在持久化这些字段。
+- **MCP initialize 返回固定协议版本** `2024-11-05`，不再原样回显客户端可能不支持的版本。
+- **`task_result` 的 4 MB 上限显式化**：`full:true` 超过 4 MB 时 `truncated` 为 true
+  并给出说明，不再静默截断。
+- **相对 `cwd` 直接拒绝**，必须传绝对路径，避免桌面宿主 CWD 不可预测。
+- **doctor 复用 `AcpClient`** 做 ACP 握手，`--smoke` 对 ACP agent 走真实 ACP 主路径
+  （不再只测 exec 降级），并报告协商到的 modes/configOptions 数量。
+
+### 测试
+
+- 全量 347 项断言通过（manifests 44、e2e 232、resilience 28、proxy 43）。
+  新增覆盖：终态 CAS、旧 running 记录的 cancel 不误发信号、孤儿子进程组回收、
+  失败分类、ACP `max_tokens/refusal/cancelled/unknown` stopReason、
+  `session/resume` 分支、resume 继承 agent_name/extra_args/timeout、resume 重新
+  应用 model、read-only 各厂商的 flag/模式与不可强制时的失败、model 拼错失败、
+  worktree 隔离、并发上限、cleanup 的 dry-run/删除/启动保留期、prompt 走 stdin、
+  codex `--image` 与 ACP image block、缺图能力时失败、`notifications/cancelled`
+  结束等待、分页、大结果截断、相对 cwd 拒绝、doctor 的 exec/ACP smoke、
+  `recent_usage` 别名与上下文占用分离。
+- CI 改为 Node 18/22 矩阵，并对 `install.sh`、`uninstall.sh`、`bin/*.sh`、
+  `test/run.sh` 做 `sh -n` 语法检查。
+
+### 实测
+
+- 本机 `doctor --offline` 30 项检查全绿；四家 ACP 真实握手通过，并确认
+  kimi/agy 提供 plan、opencode 接受 plan、dsh 不实现 `session/set_mode`。
+- 真实一词冒烟：codex（stdin `-`）、claude（stdin `-p`）、kimi（ACP）均返回
+  `PONG`，验证了改道后的主路径。
+
+### 文档
+
+- 修正 0.7.1 条目中的两处不一致：锁 stale 回收是 **2 秒**（不是 5 秒）；
+  PATH 解析仍用 `-ilc`（交互式 login shell，让 zsh 读 `.zshrc`），不是 `-lc`。
+- README/SKILL/orchestration 把 `quota_hint` 改称 `recent_usage` 并明确它是本地
+  任务历史；补充只读、worktree、并发上限、清理、失败分类、stdin prompt、
+  图片附件与卸载说明。
+
 ## [0.7.1] - 2026-12-08
 
 ### 修复
 
-- **任务状态写入串行化**：`updateTask` 现在持有按任务粒度的锁文件（`task.json.lock`，`open('wx')` 短退避、5 秒 stale 破除、finally 释放）并合并到磁盘最新的 task.json 上；`liveStatus` 与 `cancel_task` 的读-比较-写也在同一把锁内完成，finish 不再被过期的 cancel/interrupted 写入覆盖。新增跨进程韧性测试：两个 Node worker 各写 100 次不同字段，双方写入全部存活。
+- **任务状态写入串行化**：`updateTask` 现在持有按任务粒度的锁文件（`task.json.lock`，`open('wx')` 短退避、2 秒 stale 破除、finally 释放）并合并到磁盘最新的 task.json 上；`liveStatus` 与 `cancel_task` 的读-比较-写也在同一把锁内完成，finish 不再被过期的 cancel/interrupted 写入覆盖。新增跨进程韧性测试：两个 Node worker 各写 100 次不同字段，双方写入全部存活。
 - **取消真正走完协议**：收到 SIGTERM/SIGINT 后 runner 先给 ACP 发 `session/cancel`，最多等 2 秒让 prompt 以 `stopReason cancelled` 收尾，再 SIGTERM 进程组、2 秒后 SIGKILL；exec 路径立即发信号、2 秒后 SIGKILL。被取消任务的错误落为 `canceled by user` 而非 `ACP server exited (signal SIGTERM)`；`cancel_task` 只记 `cancelRequestedAt`，锁内重读让 runner 写入的终态优先。
 - **损坏 task.json 可诊断**：`readTask` 对每个损坏文件记一次日志并记住 id；task_status 列表在 note/corrupt_task_ids 里报告损坏 id，单个查询给出清晰错误，usage_report 附同样注记。
 - **委派任务错误与续聊上下文保留**：Antigravity 的终态错误如实上报、流式 delta 正确拼装；log/result 轮询对缺失任务返回错误而非沉默；ACP resume 失败后不再回退 exec（全新任务保留回退）；codex resume 补上 `--config sandbox_mode="danger-full-access"`（对 codex 0.174.0 实测验证）。
@@ -17,7 +122,7 @@
 ### 性能
 
 - **list_agents 不再卡住 MCP 循环**：`--version` 探测改为异步并发（单个 5 秒上限），一个慢/挂死的 CLI 不再把 stdio 循环阻塞最长 48 秒；配额聚合按 task id 里的时间戳跳过窗口外的 task.json（留 1 天余量），不再全量扫描。
-- **PATH 只解析一次**：bridge 解析一次 PATH 并经 `AGENT_BRIDGE_HOST_PATH` 传给 detached runner，login shell 用 `-lc` 替代 `-ilc`（保留 6 秒超时与 basePath 兜底）。
+- **PATH 只解析一次**：bridge 解析一次 PATH 并经 `AGENT_BRIDGE_HOST_PATH` 传给 detached runner，login shell 仍用 `-ilc`（交互式，让 zsh 读 `.zshrc`；保留 6 秒超时与 basePath 兜底）。
 - **doctor 并发探测**：agent/help/ACP/网络探测并行，全局 60 秒截止（分项 5/10/10/2.5 秒上限），`--json` 形状与退出码不变；新增 `--strict` 让 doctor 失败以非零退出（默认仍友好返回 0）。
 - 只有 codex 跑 `git rev-parse`（唯一读 inGitRepo 的适配器）；ACP 收尾宽限从 3s+1.5s 降到 500ms+500ms，终态更快落盘且仍能捕获迟到的 usage_update；`task_status` 预览改为结果尾部而非前 800 字符。
 

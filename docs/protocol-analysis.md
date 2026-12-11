@@ -4,6 +4,11 @@
 > 探测工具：[tools/acp-probe.mjs](../tools/acp-probe.mjs)（只发 initialize / session/new，不发 prompt，不消耗 token）。
 >
 > **状态更新（2026-11-30，v0.6.0）**：本文的迁移建议已落地——agy/kimi/opencode 已迁 ACP，并新增第五家 dsh（DeepSeek Harness，原生 ACP）；codex 按本文结论维持 exec。协作架构设计见 [orchestration.md](orchestration.md)。
+>
+> **状态更新（2026-12-11，v0.8.0）**：codex/claude 的 exec prompt 改走 stdin；
+> 只读、worktree、并发上限、清理、失败分类、图片附件已落地。真实 ACP 探测显示
+> agy/opencode 的 plan mode 可用，kimi 2.10 的 set_mode plan 返回 internal error，
+> dsh 不实现 set_mode——只读能力按此在 `list_agents` 中如实标注。
 
 ## 结论
 

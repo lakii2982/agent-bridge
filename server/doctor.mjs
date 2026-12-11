@@ -17,8 +17,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { AGENTS, AGENT_IDS, buildAcpLaunch } from './adapters.mjs';
+import { AcpClient, runAcpTask } from './lib/acp.mjs';
 import { childEnv, hostPath, which } from './lib/paths.mjs';
-import { canReach, primeProxy, proxyInfo } from './lib/proxy.mjs';
+import { canReach, primeProxy, proxyInfo, redactProxyText } from './lib/proxy.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BRIDGE = path.join(HERE, 'bridge.mjs');
@@ -155,11 +156,12 @@ function checkRuntime() {
 async function checkProxy() {
   const info = await primeProxy();
   if (info.source === 'direct') {
-    record('warn', 'proxy', 'no proxy detected — connections go direct', info.detail);
+    record('warn', 'proxy', 'no proxy detected — connections go direct', redactProxyText(info.detail));
   } else if (info.source === 'disabled') {
-    record('warn', 'proxy', 'proxying disabled via AGENT_BRIDGE_PROXY', info.detail);
+    record('warn', 'proxy', 'proxying disabled via AGENT_BRIDGE_PROXY', redactProxyText(info.detail));
   } else {
-    record('ok', 'proxy', `${info.source}: ${info.url ?? info.socks}`, info.detail);
+    const shown = redactProxyText(info.url ?? info.socks);
+    record('ok', 'proxy', `${info.source}: ${shown}`, redactProxyText(info.detail));
     record('ok', 'proxy', `NO_PROXY excludes loopback`, info.env?.NO_PROXY);
     const endpoint = info.url ?? info.socks;
     if (endpoint) {
@@ -173,11 +175,11 @@ async function checkProxy() {
           reachable ? null : 'Start the proxy client (QuickQ/Clash), or set AGENT_BRIDGE_PROXY explicitly.',
         );
       } catch {
-        record('warn', 'proxy', 'proxy URL could not be parsed', endpoint);
+        record('warn', 'proxy', 'proxy URL could not be parsed', shown);
       }
     }
     if (!info.url && info.socks) {
-      record('warn', 'proxy', 'system exposes SOCKS only — HTTP-CONNECT-only CLIs will bypass it', info.socks);
+      record('warn', 'proxy', 'system exposes SOCKS only — HTTP-CONNECT-only CLIs will bypass it', shown);
     }
   }
 
@@ -307,72 +309,67 @@ async function checkAgents() {
 }
 
 // Full ACP handshake per ACP-capable agent: initialize + session/new, never a
-// prompt, so it costs no tokens. Catches broken ACP entry points and expired
-// logins (servers answer AUTH_REQUIRED) before a real task does.
+// prompt, so it costs no tokens. Uses the same AcpClient as the runner (one
+// implementation, no drift) and reports the negotiated resume/config surface.
 async function checkAcpHandshake(agentId) {
   const agent = AGENTS[agentId];
   const binPath = which(agent.bin);
   if (!binPath || agent.protocol !== 'acp') return;
 
-  const child = spawn(binPath, buildAcpLaunch(agent, {}), {
+  const stderrPath = path.join(os.tmpdir(), `agent-bridge-doctor-${process.pid}-${agentId}.log`);
+  const stderrFd = fs.openSync(stderrPath, 'a', 0o600);
+  const client = new AcpClient({
+    binPath,
+    args: buildAcpLaunch(agent, {}),
+    cwd: os.tmpdir(),
     env: childEnv(),
-    stdio: ['pipe', 'pipe', 'pipe'],
+    stderrFd,
+    log: () => {},
   });
-  let buf = '';
-  let stderrBuf = '';
-  const waiters = new Map();
-  child.stderr.on('data', (d) => { stderrBuf += String(d); });
-  child.stdout.on('data', (d) => {
-    buf += String(d);
-    let i;
-    while ((i = buf.indexOf('\n')) >= 0) {
-      const line = buf.slice(0, i).trim();
-      buf = buf.slice(i + 1);
-      if (!line) continue;
-      try {
-        const msg = JSON.parse(line);
-        const waiter = waiters.get(msg.id);
-        if (waiter) { waiters.delete(msg.id); waiter(msg); }
-      } catch {
-        // banner noise
-      }
-    }
-  });
-
-  const request = (id, method, params) =>
-    new Promise((resolve, reject) => {
-      const timeout = probeTimeout(ACP_TIMEOUT_MS);
-      const timer = setTimeout(() => reject(new Error(`${method} timed out after ${timeout}ms`)), timeout);
-      waiters.set(id, (msg) => {
-        clearTimeout(timer);
-        if (msg.error) reject(new Error(`${method}: ${msg.error.message ?? JSON.stringify(msg.error)}`));
-        else resolve(msg.result ?? {});
-      });
-      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
-    });
-
+  let timer = null;
   try {
-    const init = await request(1, 'initialize', {
-      protocolVersion: 1,
-      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+    client.start();
+    // The ACP client has its own generous protocol timeouts; doctor needs a
+    // bounded probe so one hung server cannot consume the whole run.
+    const budget = probeTimeout(ACP_TIMEOUT_MS);
+    const handshake = (async () => {
+      const init = await client.initialize();
+      const sessionId = await client.openSession({ cwd: os.tmpdir() });
+      return { init, sessionId };
+    })();
+    const timedOut = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`ACP handshake timed out after ${budget}ms`)), budget);
     });
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'initialized', params: {} })}\n`);
+    const { init, sessionId } = await Promise.race([handshake, timedOut]);
     const info = init.agentInfo ?? {};
-    const session = await request(2, 'session/new', { cwd: os.tmpdir(), mcpServers: [] });
     const caps = init.agentCapabilities ?? {};
-    const resume = caps.loadSession ? 'session/load ✓' : caps.sessionCapabilities?.resume ? 'session/resume ✓' : 'no resume';
+    const resume = caps.loadSession
+      ? 'session/load ✓'
+      : caps.sessionCapabilities?.resume
+        ? 'session/resume ✓'
+        : 'no resume';
+    const modes = Array.isArray(client.modes?.availableModes)
+      ? client.modes.availableModes.map((m) => m.id).join('/')
+      : 'no modes';
     record(
       'ok',
       agentId,
       `ACP handshake ok — ${info.name ?? 'unknown'} ${info.version ?? ''}`.trim(),
-      `session ${session.sessionId ?? '?'} · ${resume}`,
+      `session ${sessionId ?? '?'} · ${resume} · modes ${modes} · ${client.configOptions.length} config option(s)`,
     );
   } catch (error) {
-    const tail = stderrBuf.trim().split('\n').slice(-3).join('\n');
+    let tail = '';
+    try {
+      tail = fs.readFileSync(stderrPath, 'utf8').trim().split('\n').slice(-3).join('\n');
+    } catch {
+      // no stderr
+    }
     record('fail', agentId, 'ACP handshake failed', `${error.message}${tail ? `\nstderr: ${tail}` : ''}`);
   } finally {
-    try { child.kill('SIGTERM'); } catch { /* gone */ }
-    setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } }, 1500).unref?.();
+    clearTimeout(timer);
+    await client.close();
+    try { fs.closeSync(stderrFd); } catch { /* closed */ }
+    try { fs.unlinkSync(stderrPath); } catch { /* gone */ }
   }
 }
 
@@ -389,48 +386,92 @@ async function runSmoke(agentId) {
   }
 
   const resultFile = path.join(os.tmpdir(), `agent-bridge-smoke-${process.pid}.md`);
+  const prompt = 'Reply with exactly the single word PONG and nothing else. Do not use any tools.';
   const ctx = {
-    prompt: 'Reply with exactly the single word PONG and nothing else. Do not use any tools.',
+    prompt,
     model: null,
     cwd: os.tmpdir(),
     resultFile,
     extraArgs: [],
     agentName: null,
+    permission: 'full',
     inGitRepo: false,
     sessionId: null,
   };
-  const built = agent.buildRun(ctx);
 
   if (!asJson) console.log(`\n▶ smoke: delegating a one-word task to ${agent.bin} (this costs a token or two)\n`);
 
   const started = Date.now();
-  const child = spawn(binPath, built.args, {
-    cwd: ctx.cwd,
-    env: childEnv(built.env ?? {}),
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let stdout = '';
-  let stderr = '';
-  child.stdout.on('data', (d) => { stdout += String(d); });
-  child.stderr.on('data', (d) => { stderr += String(d); });
+  let answer = '';
+  let failure = '';
+  let detail = '';
 
-  const code = await new Promise((resolve) => {
-    const timer = setTimeout(() => { child.kill('SIGKILL'); resolve('timeout'); }, 180000);
-    child.on('close', (c) => { clearTimeout(timer); resolve(c); });
-  });
+  if (agent.protocol === 'acp') {
+    const stderrPath = path.join(os.tmpdir(), `agent-bridge-smoke-${process.pid}-${agentId}.log`);
+    const stderrFd = fs.openSync(stderrPath, 'a', 0o600);
+    try {
+      const result = await runAcpTask({
+        binPath,
+        args: buildAcpLaunch(agent, {}),
+        cwd: ctx.cwd,
+        env: childEnv(),
+        stderrFd,
+        log: () => {},
+        prompt,
+      });
+      answer = result.text ?? '';
+      if (result.stopReason && result.stopReason !== 'end_turn') {
+        failure = `stopReason ${result.stopReason}`;
+      }
+    } catch (error) {
+      failure = error.message;
+      try { detail = fs.readFileSync(stderrPath, 'utf8').trim().slice(-600); } catch { /* none */ }
+    } finally {
+      try { fs.closeSync(stderrFd); } catch { /* closed */ }
+      try { fs.unlinkSync(stderrPath); } catch { /* gone */ }
+    }
+  } else {
+    const built = agent.buildRun(ctx);
+    const child = spawn(binPath, built.args, {
+      cwd: ctx.cwd,
+      env: childEnv(built.env ?? {}),
+      stdio: [built.stdinPrompt ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => { stdout += String(d); });
+    child.stderr.on('data', (d) => { stderr += String(d); });
+    if (built.stdinPrompt) {
+      try {
+        child.stdin.end(`${prompt}\n`);
+      } catch {
+        // the close handler reports the outcome
+      }
+    }
 
-  const resultFileText = fs.existsSync(resultFile) ? fs.readFileSync(resultFile, 'utf8') : '';
-  const parsed = agent.parse({ stdout, resultFile: resultFileText });
+    const code = await new Promise((resolve) => {
+      const timer = setTimeout(() => { child.kill('SIGKILL'); resolve('timeout'); }, 180000);
+      child.on('close', (c) => { clearTimeout(timer); resolve(c); });
+    });
+
+    const resultFileText = fs.existsSync(resultFile) ? fs.readFileSync(resultFile, 'utf8') : '';
+    const parsed = agent.parse({ stdout, resultFile: resultFileText });
+    answer = parsed.text ?? '';
+    if (code !== 0 || parsed.isError || !answer.trim()) {
+      failure = parsed.error || `exit ${code}`;
+      detail = String(parsed.text.trim() || stderr.trim() || stdout.trim()).slice(-600);
+    }
+  }
+
   const seconds = ((Date.now() - started) / 1000).toFixed(1);
-
-  if (code === 0 && !parsed.isError && parsed.text.trim()) {
-    record('ok', 'smoke', `${agent.bin} answered in ${seconds}s`, parsed.text.trim().slice(0, 300));
+  if (!failure && answer.trim()) {
+    record('ok', 'smoke', `${agent.bin} answered in ${seconds}s`, answer.trim().slice(0, 300));
   } else {
     record(
       'fail',
       'smoke',
-      `${agent.bin} did not return an answer (code ${code})`,
-      String(parsed.error || parsed.text.trim() || stderr.trim() || stdout.trim()).slice(-600),
+      `${agent.bin} did not return an answer${failure ? ` (${failure})` : ''}`,
+      detail || answer.trim().slice(-600),
     );
   }
   try { fs.unlinkSync(resultFile); } catch {}

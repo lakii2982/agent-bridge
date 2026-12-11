@@ -51,10 +51,13 @@ export const AGENTS = {
     docs: 'https://developers.openai.com/codex/non-interactive',
     resume: true,
     protocol: 'exec',
+    readOnly: { exec: true, acpMode: null },
+    imageSupport: 'exec-flag',
+    imageArg: '--image',
     strengths:
       'Strongest at surgical code changes and repo-wide refactors; writes a clean final message and reports token usage.',
     permissions:
-      '--sandbox danger-full-access. Note --full-auto was removed upstream; the sandbox flag replaces it.',
+      '--sandbox danger-full-access for full runs; --sandbox read-only for permission:"read-only". Note --full-auto was removed upstream; the sandbox flag replaces it.',
     quirks:
       'No native ACP entry (only an experimental app-server); stays on the official `codex exec --json` headless protocol. Refuses to run outside a git repository unless --skip-git-repo-check is passed (added automatically when needed).',
     helpProbes: [
@@ -65,22 +68,28 @@ export const AGENTS = {
     buildRun(ctx) {
       const args = ['exec'];
       if (!ctx.inGitRepo) args.push('--skip-git-repo-check');
-      args.push('--json', '--sandbox', 'danger-full-access', '-o', ctx.resultFile);
+      const sandbox = ctx.permission === 'read-only' ? 'read-only' : 'danger-full-access';
+      args.push('--json', '--sandbox', sandbox, '-o', ctx.resultFile);
       if (ctx.model) args.push('--model', ctx.model);
+      for (const image of ctx.images ?? []) args.push('--image', image);
       if (ctx.extraArgs?.length) args.push(...ctx.extraArgs);
-      args.push(ctx.prompt);
-      return { args };
+      // `codex exec -` reads the prompt from stdin: keeps long briefs off argv
+      // and out of `ps` output.
+      args.push('-');
+      return { args, stdinPrompt: true };
     },
 
     buildResume(ctx) {
       const args = ['exec', 'resume', ctx.sessionId];
       if (!ctx.inGitRepo) args.push('--skip-git-repo-check');
       // The resume subcommand accepts sandbox_mode through --config.
-      args.push('--config', 'sandbox_mode="danger-full-access"', '--json', '-o', ctx.resultFile);
+      const sandbox = ctx.permission === 'read-only' ? 'read-only' : 'danger-full-access';
+      args.push('--config', `sandbox_mode="${sandbox}"`, '--json', '-o', ctx.resultFile);
       if (ctx.model) args.push('--model', ctx.model);
+      for (const image of ctx.images ?? []) args.push('--image', image);
       if (ctx.extraArgs?.length) args.push(...ctx.extraArgs);
-      args.push(ctx.prompt);
-      return { args };
+      args.push('-');
+      return { args, stdinPrompt: true };
     },
 
     parse({ stdout, resultFile }) {
@@ -125,9 +134,15 @@ export const AGENTS = {
     docs: 'https://docs.anthropic.com/en/docs/claude-code/cli-reference',
     resume: true,
     protocol: 'exec',
+    readOnly: { exec: true, acpMode: null },
+    // The headless `claude -p` text path has no image attachment flag. The
+    // interactive/stream-json surface can carry images, but that is a different
+    // protocol; do not pretend this adapter supports it.
+    imageSupport: false,
     strengths:
       'Strong at architectural reasoning, code review, multi-file edits, and complex debugging. Reports token usage and cost in JSON output.',
-    permissions: '--dangerously-skip-permissions (unattended full autonomy).',
+    permissions:
+      '--dangerously-skip-permissions for full runs; --permission-mode plan for permission:"read-only".',
     quirks:
       'Uses the official `claude -p --output-format json` headless mode in the absence of a native ACP entry. Follow-ups use `--resume <session_id>`. API or auth errors can exit with code 0 and set `is_error: true` in the JSON payload.',
     helpProbes: [
@@ -135,19 +150,24 @@ export const AGENTS = {
     ],
 
     buildRun(ctx) {
-      const args = ['-p', ctx.prompt, '--output-format', 'json', '--dangerously-skip-permissions'];
+      const args = ['-p', '--output-format', 'json'];
+      if (ctx.permission === 'read-only') args.push('--permission-mode', 'plan');
+      else args.push('--dangerously-skip-permissions');
       if (ctx.model) args.push('--model', ctx.model);
       if (ctx.agentName) args.push('--agent', ctx.agentName);
       if (ctx.extraArgs?.length) args.push(...ctx.extraArgs);
-      return { args };
+      // `claude -p` with no positional prompt reads the prompt from stdin.
+      return { args, stdinPrompt: true };
     },
 
     buildResume(ctx) {
-      const args = ['--resume', ctx.sessionId, '-p', ctx.prompt, '--output-format', 'json', '--dangerously-skip-permissions'];
+      const args = ['--resume', ctx.sessionId, '-p', '--output-format', 'json'];
+      if (ctx.permission === 'read-only') args.push('--permission-mode', 'plan');
+      else args.push('--dangerously-skip-permissions');
       if (ctx.model) args.push('--model', ctx.model);
       if (ctx.agentName) args.push('--agent', ctx.agentName);
       if (ctx.extraArgs?.length) args.push(...ctx.extraArgs);
-      return { args };
+      return { args, stdinPrompt: true };
     },
 
     parse({ stdout }) {
@@ -200,10 +220,16 @@ export const AGENTS = {
       // top of the bridge approving every permission request anyway.
       mode: 'yolo',
     },
+    readOnly: {
+      exec: false,
+      acpMode: 'plan',
+      note: 'kimi 2.10.0 advertises plan but rejects session/set_mode plan with an internal error; read-only tasks fail safely rather than running full-access.',
+    },
+    imageSupport: 'acp',
     strengths:
       'Very large context window (K-series up to 1M) and strong long-horizon agent behaviour; good for whole-repo analysis. ACP configOptions also offer GLM-5.3 models and a thinking level (low/high/max).',
     permissions:
-      'ACP: the bridge auto-approves session/request_permission and sets the session mode to yolo (session/set_mode).',
+      'ACP: the bridge auto-approves session/request_permission and sets the session mode to yolo (session/set_mode). read-only requires the server to offer the "plan" mode.',
     quirks:
       'ACP session/new exposes configOptions for model/thinking/mode; model values look like "kimi-code/k3". Exit code 4 (exec mode) means the session is held by another process.',
     helpProbes: [{ args: ['--help'], expect: ['-p', '--output-format', '-S', '-m'] }],
@@ -273,8 +299,15 @@ export const AGENTS = {
       // --process-per-session isolates each delegated session in its own
       // worker, which is what parallel delegation wants.
       args: ['acp', '--dangerously-skip-permissions', '--process-per-session'],
+      readOnlyArgs: ['acp', '--process-per-session'],
       agentArg: '--agent',
     },
+    readOnly: {
+      exec: false,
+      acpMode: 'plan',
+      note: 'plan mode is verified on agy 1.5.28; the bridge also omits --dangerously-skip-permissions in read-only launches.',
+    },
+    imageSupport: 'acp',
     strengths:
       'Google Antigravity agent: Gemini/Claude models, built-in browser and computer tools, subagents and named agents; reasoning effort selectable per run.',
     permissions:
@@ -375,6 +408,12 @@ export const AGENTS = {
       // ACP mode starts a private server process (not the shared background
       // service), so sessions are isolated per delegated task.
     },
+    readOnly: {
+      exec: false,
+      acpMode: 'plan',
+      note: 'plan is accepted via session/set_mode even though the ACP server does not advertise a mode list (verified on opencode 2.5.1).',
+    },
+    imageSupport: 'acp',
     strengths:
       'Provider-agnostic: any model from any configured provider via ACP model selection (or -m provider/model in exec mode), plus named agents. BYOK models bypass subscription quotas entirely.',
     permissions:
@@ -448,6 +487,12 @@ export const AGENTS = {
       // stdio until the client disconnects.
       args: ['--profile', 'acp'],
     },
+    readOnly: {
+      exec: false,
+      acpMode: null,
+      note: 'dsh 0.2.3 does not implement session/set_mode, so it has no enforceable read-only mode; read-only requests are rejected up front.',
+    },
+    imageSupport: false,
     strengths:
       'DeepSeek models over two billing channels (official API key or DeepSeek account balance): flash tiers are cheap and fast, v4-pro handles hard agentic coding; reasoning effort selectable per run (off/low/high/max). No 5-hour subscription window — good overflow lane.',
     permissions:
@@ -496,9 +541,11 @@ export function getAgent(id) {
  * extras (named agent, extra_args escape hatch). Model and mode do NOT go
  * here — they are negotiated over the protocol (set_config_option/set_mode).
  */
-export function buildAcpLaunch(agent, { agentName = null, extraArgs = [] } = {}) {
+export function buildAcpLaunch(agent, { agentName = null, extraArgs = [], permission = 'full' } = {}) {
   if (!agent.acp) throw new Error(`${agent.label} has no ACP launch configuration`);
-  const args = [...agent.acp.args];
+  const args = [
+    ...(permission === 'read-only' && agent.acp.readOnlyArgs ? agent.acp.readOnlyArgs : agent.acp.args),
+  ];
   if (agent.acp.agentArg && agentName) args.push(agent.acp.agentArg, agentName);
   if (extraArgs?.length) args.push(...extraArgs);
   return args;
