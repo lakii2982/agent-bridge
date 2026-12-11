@@ -23,6 +23,15 @@ const LOOPBACK_BYPASS = ['localhost', '127.0.0.1', '::1', '0.0.0.0', '*.local'];
 
 let cached = null;
 
+/**
+ * Strip credentials from a proxy URL before it is shown to a model, written to
+ * a log, or printed by doctor. Keeps the endpoint and source readable.
+ */
+export function redactProxyText(value) {
+  if (value == null) return null;
+  return String(value).replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, '$1');
+}
+
 /** Parse `scutil --proxy` output (macOS) into a proxy description. */
 export function parseProxyDump(text) {
   const field = (name) => {

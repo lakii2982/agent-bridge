@@ -162,6 +162,27 @@ export function updateTask(id, patch) {
   });
 }
 
+/**
+ * Compare-and-set state transition. Only applies `patch` when the on-disk
+ * status is one of `fromStatuses`; returns null otherwise.
+ *
+ * This is how terminal states stay terminal: a stale writer (for example the
+ * bridge recording the runner pid right after spawn) must never turn a task
+ * that already finished back into "running".
+ */
+export function transitionTask(id, fromStatuses, patch) {
+  const paths = taskPaths(id);
+  if (!fs.existsSync(paths.task)) return null;
+  const allowed = new Set(Array.isArray(fromStatuses) ? fromStatuses : [fromStatuses]);
+  return withTaskLock(id, () => {
+    const current = readTask(id);
+    if (!current || !allowed.has(current.status)) return null;
+    const next = { ...current, ...patch, updatedAt: new Date().toISOString() };
+    writeJsonAtomic(paths.task, next);
+    return next;
+  });
+}
+
 export function listTaskIds() {
   try {
     return fs
@@ -173,14 +194,16 @@ export function listTaskIds() {
   }
 }
 
-export function listTasks({ limit = 20 } = {}) {
+export function listTasks({ limit = 20, offset = 0 } = {}) {
   const tasks = [];
   for (const id of listTaskIds()) {
     const task = readTask(id);
     if (task) tasks.push(task);
   }
   tasks.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
-  return tasks.slice(0, limit);
+  const start = Math.max(0, Math.floor(Number(offset) || 0));
+  const end = limit === Infinity ? undefined : start + Math.max(0, Math.floor(Number(limit) || 0));
+  return tasks.slice(start, end);
 }
 
 /** Read the tail of a text file without loading the whole thing. */
@@ -200,9 +223,12 @@ export function tailFile(file, { maxBytes = 20000, maxLines = 0 } = {}) {
     fs.readSync(fd, buffer, 0, length, start);
     let text = buffer.toString('utf8');
     if (start > 0) {
-      // Drop a leading partial line.
+      // Drop a leading partial line, but only when a complete line follows it.
+      // A single huge line (no newline in the window) must not become empty.
       const firstNewline = text.indexOf('\n');
-      if (firstNewline >= 0) text = text.slice(firstNewline + 1);
+      if (firstNewline >= 0 && firstNewline < text.length - 1) {
+        text = text.slice(firstNewline + 1);
+      }
     }
     if (maxLines > 0) {
       const lines = text.split('\n');

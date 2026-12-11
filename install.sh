@@ -133,7 +133,17 @@ NODE_BIN=$(find_node) || {
   echo "✖ Node.js not found. Install Node 18+ (brew install node), then re-run." >&2
   exit 1
 }
-echo "✔ node: $NODE_BIN ($("$NODE_BIN" --version))"
+NODE_VERSION=$("$NODE_BIN" -p "process.versions.node")
+NODE_MAJOR=$(printf '%s' "$NODE_VERSION" | cut -d. -f1)
+NODE_MINOR=$(printf '%s' "$NODE_VERSION" | cut -d. -f2)
+if [ "${NODE_MAJOR:-0}" -lt 18 ]; then
+  echo "✖ node $NODE_VERSION is too old; agent-bridge requires Node 18+." >&2
+  exit 1
+fi
+echo "✔ node: $NODE_BIN (v$NODE_VERSION)"
+if [ "${NODE_MAJOR}" -lt 22 ] || { [ "${NODE_MAJOR}" -eq 22 ] && [ "${NODE_MINOR:-0}" -lt 3 ]; }; then
+  echo "⚠ node $NODE_VERSION: the bridge itself works, but the DSH bundle needs Node ≥ 22.3 (process.getBuiltinModule)." >&2
+fi
 
 # Replace a path with a symlink, idempotently. Existing symlinks are removed.
 # A real file/directory is never deleted: it is moved aside to a timestamped

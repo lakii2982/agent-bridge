@@ -60,15 +60,22 @@ agent-bridge 内。换宿主不改变可用的 worker 集合。再新增一家�
 3. **续聊复用。** `resume_task` 沿用厂商会话上下文，追问不必重读仓库——省对方额度，
    也省 brief 的写作成本。ACP 化后 sessionId 在 `session/new` 时即落盘，中途被杀也能续；
    codex 走 `codex exec resume`，claude 走 `--resume`。
-4. **降级链。** 429 / 未登录 / 配额耗尽时，按 `error` 与 `stderr_tail` 判断原因，换一家
-   重派同一 brief（不要原地重试）。推荐顺序：codex ↔ claude 互换（实现/评审）、
+4. **降级链。** 429 / 未登录 / 配额耗尽时，按 `failure_kind`、`error` 与 `stderr_tail`
+   判断原因，换一家重派同一 brief（不要原地重试）。推荐顺序：codex ↔ claude 互换（实现/评审）、
    codex ↔ dsh-v4-pro 互换（代码）、kimi ↔ opencode 互换（阅读）、antigravity ↔ claude
    互换（整体方案/多模态评审）、任意家 → opencode BYOK（兜底）。
 5. **订阅型与余额型混用。** codex/claude/kimi/agy 是订阅窗口（5h/周），dsh/opencode 是
    按量或自带 key——把深夜批量、高峰溢出、不紧急任务导向余额型通道，订阅额度留给交互时段。
 6. **用量可视。** ACP 任务已把各家上报的 token usage 存进 task.json（`usage` 字段），
    codex 的 `turn.completed` 与 claude 的 JSON 结果也有。`usage_report` 按 agent × 天/周
-   聚合，`list_agents` 每家带 7 天 `quota_hint`——批量派活前先看哪条通道快见底。
+   聚合，`list_agents` 每家带 7 天 `recent_usage`——批量派活前先看哪条通道最近失败率高、
+   失败原因是什么、token 烧得猛。**注意：没有 CLI 暴露剩余订阅额度或窗口重置时间，
+   `recent_usage`/`quota_hint` 只是本地历史统计，不是配额读数。**
+7. **并发与隔离。** 每家默认最多 4 个并发任务（`AGENT_BRIDGE_MAX_CONCURRENCY`）；
+   同一仓库的并行写任务用 `worktree:true`，不要共用 cwd。只读评审用
+   `permission:"read-only"`：codex/claude 用厂商 flag，agy/opencode 的 plan 模式
+   实测可用，kimi 2.10 的 plan set_mode 会报 internal error、dsh 没有 set_mode——
+   这两家会安全失败，不会退回全权。
 
 ## 4. 编排模式库
 
@@ -81,33 +88,46 @@ agent-bridge 内。换宿主不改变可用的 worker 集合。再新增一家�
 | **蓝图-施工分离** | 宿主把 brief 一次写全（文件、约束、验收标准），施工者一次做对 | 一切委托——减少 resume 轮次就是省额度 |
 | **交叉验证** | 同一问题派两家，比对答案 | 方案选型、疑难 bug 定位 |
 
-## 5. 工程保障（v0.7.0 已落地）
+## 5. 工程保障（v0.8.0 已落地）
 
 - **四宿主原生接入**：Claude（本地市场 + 插件）、Codex（市场 + 缓存插件）、
   Antigravity（`$AGY_CONFIG_DIR/plugins/agent-bridge` 软链 + 生成的 `mcp_config.json`）、
   DSH（profile `node_modules` 软链 + `package.json` 的 `dsh.profile.bundles` + 技能软链）。
-  一个 `install.sh` 全部幂等装好，缺哪个 CLI 就跳过哪个。
+  一个 `install.sh` 全部幂等装好，缺哪个 CLI 就跳过哪个；`uninstall.sh` 可逆地移除注册与软链。
 - **协议统一**：四家 ACP（initialize → session/new|load|resume → prompt →
   session/update），一套 client 代码；codex 维持官方 exec，claude 走 `-p` JSON exec。
+  四家 ACP 与 claude/codex 的 prompt 都走 stdin 或协议帧，不依赖 argv。
 - **无人值守**：bridge 自动批准所有 `session/request_permission`；kimi 额外
   `session/set_mode yolo`；agy 启动带 `--dangerously-skip-permissions`；claude 带
-  `--dangerously-skip-permissions`。
+  `--dangerously-skip-permissions`。`permission:"read-only"` 是显式的受限档位。
 - **自动降级（仅新任务）**：新任务的 ACP 握手失败会自动回退该家 exec 模式
   （task.json 记 `fallbackFrom`）；续聊任务永不降级，dsh 没有 exec 续聊，
-  强设 `AGENT_BRIDGE_PROTOCOL=exec` 会让它的 `resume_task` 直接失败。
+  强设 `AGENT_BRIDGE_PROTOCOL=exec` 会让它的 `resume_task` 直接失败。只读任务在没有
+  只读 exec 能力时拒绝降级。
+- **状态可信**：task.json 写入走按任务锁 + 原子 rename + 终态 CAS；runner 失联时
+  reconcile 为 `interrupted` 并清理可确认身份的孤儿进程组；取消前校验 runner 身份。
 - **可观测**：结构化进度（tool_call / plan / permission / usage）写进 stdout.log，
-  `task_log` 实时可看；`stop_reason` 与 `usage` 入 task.json。
-- **可验证**：doctor 对四家 ACP 做真实握手（不耗 token），并对每家核对 CLI flag
-  漂移；mock 测试覆盖协议、降级、取消、恢复与多宿主清单。
+  `task_log` 实时可看；`stop_reason`、`usage`、`failure_kind`、`model_applied` 入
+  task.json；上下文占用与计费 token 分开统计。
+- **多模态**：`images` 支持 codex `--image` 与 kimi/antigravity/opencode 的 ACP
+  image block；claude 的 `-p` 文本路径和 dsh 会明确拒绝附件。
+- **可治理**：`cleanup_tasks` 清理旧任务/worktree/scratch（默认 dry-run）；
+  `AGENT_BRIDGE_RETENTION_DAYS` 可选自动保留期。
+- **可验证**：doctor 对四家 ACP 做真实握手（不耗 token），smoke 走各自主路径，
+  对每家核对 CLI flag 漂移；mock 测试覆盖协议、降级、取消、恢复、只读、worktree、
+  并发上限、清理、失败分类与多宿主清单。
 
 ## 6. 演进路线（未实现，按价值排序）
 
-- **Phase 3 — route_task 声明式派活**：`{intent, difficulty, needs}` → 按能力画像 +
-  近期失败率 + 用量自动选家。`usage_report` 的数据已经够用，下一步是把它接进路由。
-- **Phase 4 — worktree 隔离与并发上限**：委派时自动开 git worktree，并行任务零互踩；
-  每家并发上限防止单家窗口被打爆。
+- **Phase 5 — route_task 声明式派活**：`{intent, difficulty, needs}` → 按能力画像 +
+  近期失败率/失败分类 + 用量自动选家。`usage_report` 的 `failure_kinds` 与
+  `recent_usage` 数据已经够用，下一步是把它接进路由。
+- **Phase 6 — 厂商额度读数**：目前没有任何 CLI 暴露剩余订阅额度/重置时间；
+  如果将来有官方 API，再把 `recent_usage` 升级成真正的 quota 感知。
 - **codex ACP 适配器**（`@agentclientprotocol/codex-acp`）：仅当统一权限/续聊语义带来
   明确收益时再评估；第三方适配器的版本耦合成本见 protocol-analysis.md。
+- **MCP 事件推送**：把 task 状态变化从轮询改成 MCP notifications，宿主不必反复
+  `task_result`；当前保持轮询是为了兼容所有宿主的 2024-11-05 stdio 实现。
 
 ## 7. 反模式（别这么做）
 

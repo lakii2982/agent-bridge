@@ -20,9 +20,12 @@ Four of the six speak **ACP** (Agent Client Protocol) natively — the bridge
 drives a real session (`session/new` → `session/prompt`, progress via
 `session/update`, resume via `session/load`/`session/resume`). `codex` stays on
 its official `codex exec --json` headless protocol, and `claude` uses
-`claude -p --output-format json`. If an ACP handshake fails, a **fresh** task
-falls back to that CLI's exec mode; resume tasks never fall back (they would
-lose the session context).
+`claude -p --output-format json`. Both receive the prompt over stdin, so long
+briefs do not hit command-line limits or show up in `ps`. If an ACP handshake
+fails, a **fresh** task falls back to that CLI's exec mode; resume tasks never
+fall back (they would lose the session context). A task that asked for
+`permission: "read-only"` also refuses an exec fallback unless that CLI can
+enforce read-only.
 
 Two things make this different from a host's built-in subagent feature:
 
@@ -80,11 +83,17 @@ version:
   `delegate_task` tools reach all six CLIs. Do not assume the host's own vendor
   is the only or default worker.
 - **Check the lanes before spreading a batch.** `usage_report` aggregates the
-  recent history per vendor (task counts, success/failure, duration, token
-  usage over the last N days, day or week buckets); each `list_agents` entry
-  carries the same summary as `quota_hint`. Route around a lane with a rising
-  failure rate or heavy token burn this week, and prefer a fresh lane for bulk
-  work.
+  recent history per vendor (task counts, success/failure **by kind**, duration,
+  token usage over the last N days, day or week buckets); each `list_agents`
+  entry carries the same summary as `recent_usage` (`quota_hint` is a
+  backwards-compatible alias). These are local task statistics, **not vendor
+  remaining quota** — no CLI exposes the subscription window. Route around a
+  lane with a rising failure rate or heavy token burn this week, and prefer a
+  fresh lane for bulk work. A task's `failure_kind` (`auth`, `rate_limit`,
+  `quota`, `network`, `model`, `protocol`, …) tells you which lane to try next.
+- **Respect the concurrency cap.** Each agent accepts at most 4 concurrent tasks
+  by default (`AGENT_BRIDGE_MAX_CONCURRENCY`); a delegation over the cap fails
+  with a clear error. Fan out across vendors, not all at one lane.
 - **Tier the work.** Mechanical/bulk tasks → `dsh` (flash) or `opencode` BYOK.
   Hard, quality-critical tasks → `codex`, `claude`, `dsh` v4-pro, or
   `antigravity` with high effort. Keep the host's own turns for decomposition,
@@ -96,11 +105,14 @@ version:
   `claude` (holistic/multimodal review), any → `opencode` BYOK (overflow).
 - **Resume beats re-brief.** `resume_task` continues the vendor session with
   its context intact — much cheaper than a fresh delegation that re-reads the
-  repo. All six can resume over their native session: the four ACP agents via
-  `session/load`/`session/resume`, `codex` via `codex exec resume`, and `claude`
-  via `--resume`. One caveat: an ACP handshake failure falls back to exec only
-  for **fresh** tasks — resume tasks never fall back, and `dsh` in particular
-  cannot resume without ACP (`dsh headless` has no continue flag).
+  repo. It inherits the parent's `agent_name`, `extra_args`, `timeout` and
+  `permission` unless you override them. All six can resume over their native
+  session: the four ACP agents via `session/load`/`session/resume`, `codex` via
+  `codex exec resume`, and `claude` via `--resume`. One caveat: an ACP handshake
+  failure falls back to exec only for **fresh** tasks — resume tasks never
+  fall back, and `dsh` in particular cannot resume without ACP (`dsh headless`
+  has no continue flag). ACP resume re-reads configOptions/modes from the
+  load/resume response, so the model is applied rather than silently dropped.
 - **Review across vendors.** For risky changes, have one vendor implement and
   another review; different model families catch different mistakes.
 
@@ -116,15 +128,29 @@ self-contained:
 - Ask for the answer in the form you need (a summary, a diff, a table, a list).
 - Do not reference "the file you just showed me" or "as discussed above".
 
-## `cwd` decides scope
+## `cwd`, `permission` and `worktree`
 
-Pass an absolute `cwd`. The agent can read and write freely there, and these CLIs
-run in full-autonomy mode — nobody is watching for an approval prompt. Prefer a
-specific project directory over a home directory, and never point it at
-something that must not change.
+Pass an absolute `cwd` (relative paths are rejected). By default the agent can
+read and write freely there. Prefer a specific project directory over a home
+directory, and never point it at something that must not change.
 
-Parallel tasks that touch the same repository need separate working directories
-(or git worktrees) — two agents editing the same tree will race.
+- `permission: "read-only"` asks for a read-only sandbox/mode: codex uses
+  `--sandbox read-only`, claude uses `--permission-mode plan`, ACP agents
+  negotiate the `plan` session mode. If the agent cannot enforce it, the task
+  fails instead of silently running full-access. Use it for reviews and
+  analysis. Known limits: kimi 2.10 advertises plan but rejects the set_mode
+  call, and dsh has no set_mode at all — both fail safely. `list_agents`
+  reports per-agent `read_only.supported` plus a note.
+- `worktree: true` creates an isolated git worktree from `cwd` and runs the
+  agent there. Requires `cwd` inside a git repository. The worktree is left in
+  place after the run for inspection/integration; remove it with
+  `cleanup_tasks` or `git worktree remove`.
+- Parallel tasks that touch the same repository should use `worktree: true` (or
+  separate checkouts) — two agents editing the same tree will race.
+- `images: ["/abs/shot.png"]` attaches png/jpg/webp/gif files (≤20 MB). Supported
+  by codex (`--image`) and by kimi/antigravity/opencode over ACP image blocks;
+  claude's headless text path and dsh reject images up front. Keep image paths
+  absolute and on the host filesystem.
 
 Without `cwd`, the job runs in a scratch directory under the work root
 (`~/agent-bridge-work/<task_id>/`) and cannot see the user's project.
@@ -146,10 +172,11 @@ Do not re-delegate the same work because a job is slow. One `task_result` with a
 generous `wait_ms` plus an occasional `task_log` is cheaper than spawning a
 duplicate.
 
-To abandon a job, use `cancel_task`: the bridge sends the protocol's
-`session/cancel` and gives the ACP server ~2s to settle, then SIGTERMs the
-process group and SIGKILLs it ~2s later if needed. A canceled task ends with
-`status: "canceled"` and `error: "canceled by user"`.
+To abandon a job, use `cancel_task`: the bridge first reconciles the task and
+verifies it is still the runner it started (so a recycled PID is never
+signalled), sends the protocol's `session/cancel`, gives the ACP server ~2s to
+settle, then SIGTERMs the process group and SIGKILLs it ~2s later if needed. A
+canceled task ends with `status: "canceled"` and `error: "canceled by user"`.
 
 ## Follow-ups
 
@@ -167,8 +194,11 @@ session files still exist. For a different direction, delegate fresh instead.
 ## Failure handling
 
 A task's `status` is `succeeded`, `failed`, `timeout`, `canceled`, or
-`interrupted`. For anything but success, read `error` and `stderr_tail` — they
-usually name the cause (missing auth, bad flag, rate limit). Common causes:
+`interrupted`. For anything but success, read `failure_kind`, `error` and
+`stderr_tail` — `failure_kind` classifies the cause as `auth`, `rate_limit`,
+`quota`, `network`, `model`, `capability`, `protocol`, `cli_missing`, `parse`,
+`canceled`, `timeout`, `interrupted` or `unknown`, which is what makes "fail
+over, don't retry" actionable. Common causes:
 the CLI is not logged in (run `codex login`; run `claude` once to sign in or set
 `ANTHROPIC_API_KEY`; `kimi login`; `opencode auth login`; or boot `dsh` once),
 or `codex` was pointed at a directory outside a git repo (it is handled
@@ -200,5 +230,8 @@ post-upgrade breakage.
 - These agents act on the user's real machine. Only delegate file-modifying work
   when the user asked for changes, and say which directory you scoped it to.
 - Do not paste secrets, tokens, or private keys into a delegation prompt.
-- `full: true` on `task_result` returns the entire answer; the default returns
-  the tail. Read `result_file` directly for anything large.
+- `full: true` on `task_result` returns the entire answer up to 4 MB; the
+  default returns the tail. `result_file` is a path on the **host** filesystem,
+  which a sandboxed host may not be able to read — use `task_result`/`task_log`
+  through MCP for portable access. Use `cleanup_tasks` (dry-run by default) to
+  retire old task directories and worktrees.

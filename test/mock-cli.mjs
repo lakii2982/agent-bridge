@@ -43,6 +43,12 @@ if (args.includes('--help') || args.includes('-h')) {
 
 const isAcp = name !== 'claude' && (args.includes('acp') || (args[0] === '--profile' && args[1] === 'acp'));
 
+async function readStdinText() {
+  let text = '';
+  for await (const chunk of process.stdin) text += chunk;
+  return text;
+}
+
 if (isAcp) {
   const sessionId = `acp_${name}_mock_1`;
   let loaded = false;
@@ -52,9 +58,29 @@ if (isAcp) {
 
   const send = (msg) => process.stdout.write(`${JSON.stringify(msg)}\n`);
   const update = (u) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: u } });
+  const configOptions = [
+    {
+      id: 'model', name: 'Model', category: 'model', type: 'select',
+      currentValue: 'mock/default',
+      options: [
+        { value: 'mock/default', name: 'Mock Default' },
+        { value: 'mock-large', name: 'Mock Large' },
+      ],
+    },
+  ];
+  const modes = {
+    currentModeId: 'default',
+    availableModes: [
+      { id: 'default', name: 'Default' },
+      { id: 'yolo', name: 'YOLO' },
+      ...(args.includes('--no-plan') ? [] : [{ id: 'plan', name: 'Plan (read-only)' }]),
+    ],
+  };
 
   function handlePrompt(msg) {
-    const text = (msg.params?.prompt ?? []).map((b) => b.text ?? '').join('');
+    const blocks = msg.params?.prompt ?? [];
+    const text = blocks.map((b) => b.text ?? '').join('');
+    const imageCount = blocks.filter((b) => b.type === 'image').length;
     promptRequestId = msg.id;
 
     const finishTurn = (perm) => {
@@ -65,10 +91,15 @@ if (isAcp) {
       }
       update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking…' } });
       update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `MOCK-${name.toUpperCase()}-ACP-${loaded ? 'FOLLOWUP' : 'FRESH'} [perm:${perm}] ` } });
-      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `answer for: ${text}` } });
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `answer for: ${text} [img:${imageCount}]` } });
       // camelCase on purpose: usage_report must normalize across vendors.
       update({ sessionUpdate: 'usage_update', inputTokens: 100, outputTokens: 20 });
-      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+      let stopReason = 'end_turn';
+      if (text.includes('__STOP_MAX_TOKENS__')) stopReason = 'max_tokens';
+      else if (text.includes('__STOP_REFUSAL__')) stopReason = 'refusal';
+      else if (text.includes('__STOP_CANCELLED__')) stopReason = 'cancelled';
+      else if (text.includes('__STOP_UNKNOWN__')) stopReason = 'something_else';
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason } });
       // dsh reports usage only AFTER the turn response (real kimi behaves this
       // way), pinning the runner's late-usage fallback. Context-window shape.
       if (name === 'dsh') {
@@ -138,7 +169,17 @@ if (isAcp) {
             id: msg.id,
             result: {
               protocolVersion: 1,
-              agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {}, list: {} } },
+              agentCapabilities: {
+                // --resume-only exercises the session/resume branch; the default
+                // mock prefers session/load.
+                ...(args.includes('--resume-only') ? {} : { loadSession: true }),
+                sessionCapabilities: { resume: {}, close: {}, list: {} },
+                promptCapabilities: {
+                  image: !args.includes('--no-image'),
+                  audio: false,
+                  embeddedContext: true,
+                },
+              },
               agentInfo: { name: `${name}-mock-acp`, version: '9.9.9-mock' },
             },
           });
@@ -153,26 +194,7 @@ if (isAcp) {
           send({
             jsonrpc: '2.0',
             id: msg.id,
-            result: {
-              sessionId,
-              configOptions: [
-                {
-                  id: 'model', name: 'Model', category: 'model', type: 'select',
-                  currentValue: 'mock/default',
-                  options: [
-                    { value: 'mock/default', name: 'Mock Default' },
-                    { value: 'mock-large', name: 'Mock Large' },
-                  ],
-                },
-              ],
-              modes: {
-                currentModeId: 'default',
-                availableModes: [
-                  { id: 'default', name: 'Default' },
-                  { id: 'yolo', name: 'YOLO' },
-                ],
-              },
-            },
+            result: { sessionId, configOptions, modes },
           });
           break;
         }
@@ -185,7 +207,16 @@ if (isAcp) {
           // History replay arrives BEFORE the load response; the client must
           // not fold it into the next answer.
           update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'HISTORY-REPLAY-MARKER ' } });
-          send({ jsonrpc: '2.0', id: msg.id, result: {} });
+          send({ jsonrpc: '2.0', id: msg.id, result: { configOptions, modes } });
+          break;
+        case 'session/resume':
+          if (args.includes('--handshake-fail')) {
+            send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'simulated resume failure' } });
+            break;
+          }
+          loaded = true;
+          process.stderr.write('session/resumed\n');
+          send({ jsonrpc: '2.0', id: msg.id, result: { configOptions, modes } });
           break;
         case 'session/set_mode':
           process.stderr.write(`set_mode:${msg.params?.modeId}\n`);
@@ -235,7 +266,15 @@ function resolvePrompt() {
   }
 }
 
-const prompt = resolvePrompt();
+// claude -p with no positional prompt and `codex exec -` both read stdin.
+const claudePromptIndex = args.indexOf('-p');
+const claudeReadsStdin =
+  name === 'claude' &&
+  claudePromptIndex >= 0 &&
+  (!args[claudePromptIndex + 1] || String(args[claudePromptIndex + 1]).startsWith('-'));
+const codexReadsStdin = name === 'codex' && args[args.length - 1] === '-';
+const stdinPrompt = claudeReadsStdin || codexReadsStdin;
+const prompt = stdinPrompt ? (await readStdinText()).trim() : resolvePrompt();
 const isResume =
   args.includes('resume') || args.includes('--resume') || args.includes('-S') || args.includes('--session') || args.includes('--continue') || args.includes('--conversation');
 

@@ -20,6 +20,7 @@ import { spawn } from 'node:child_process';
 
 import { getAgent } from './adapters.mjs';
 import { runAcpTask } from './lib/acp.mjs';
+import { classifyFailure } from './lib/failure.mjs';
 import { childEnv } from './lib/paths.mjs';
 import { primeProxy } from './lib/proxy.mjs';
 import {
@@ -54,8 +55,12 @@ if (!task) die(`task ${id} not found`);
 
 const agent = getAgent(task.agent);
 const protocol = task.protocol ?? agent.protocol ?? 'exec';
+const permission = task.permission ?? 'full';
+const readOnly = permission === 'read-only';
+const promptVia = task.promptVia ?? 'argv';
 const stdoutFd = fs.openSync(paths.stdout, 'a', 0o600);
 const stderrFd = fs.openSync(paths.stderr, 'a', 0o600);
+const MAX_EXEC_ARGV_BYTES = Number(process.env.AGENT_BRIDGE_MAX_ARGV_BYTES) || 96 * 1024;
 
 // Cancel sequence: on SIGTERM the runner asks the ACP server to cancel and
 // gives the in-flight prompt this long to settle (or the server to exit)
@@ -166,12 +171,34 @@ function finish({ code = null, signal = null, error = null, result = null } = {}
     }
   }
 
+  // ACP stop reasons are a closed vocabulary. Only end_turn is a success;
+  // a refusal, a token/turn cap, a server-side cancel and anything unknown
+  // must not be reported as a completed answer. (`refused` is kept as a
+  // vendor variant; the ACP spelling is `refusal`.)
+  const stop = String(stopReason ?? '');
   let status = 'failed';
-  if (canceled) status = 'canceled';
-  else if (timedOut) status = 'timeout';
-  else if (error) status = 'failed';
-  else if (result) status = stopReason === 'refused' ? 'failed' : 'succeeded';
-  else if (code === 0) status = 'succeeded';
+  let canceledBy = null;
+  if (canceled) {
+    status = 'canceled';
+    canceledBy = 'user';
+  } else if (timedOut) {
+    status = 'timeout';
+  } else if (error) {
+    status = 'failed';
+  } else if (result) {
+    if (stop === 'cancelled' || stop === 'canceled') {
+      status = 'canceled';
+      canceledBy = 'agent';
+      error = 'canceled by agent';
+    } else if (stop === '' || stop === 'end_turn') {
+      status = 'succeeded';
+    } else {
+      status = 'failed';
+      error = `agent stopped early (stopReason: ${stop})`;
+    }
+  } else if (code === 0) {
+    status = 'succeeded';
+  }
 
   const stderrTail = tailFile(paths.stderr, { maxBytes: 4000, maxLines: 40 });
   // Timeout/cancel own the narrative: a killed ACP server also rejects its
@@ -181,21 +208,31 @@ function finish({ code = null, signal = null, error = null, result = null } = {}
     status === 'succeeded'
       ? null
       : status === 'canceled'
-        ? 'canceled by user'
+        ? `canceled by ${canceledBy ?? 'user'}`
         : timedOut
           ? `timed out after ${task.timeoutMs} ms`
           : error ??
             (result
               ? `agent stopped with stopReason "${stopReason}"`
               : `exited with code ${code}${signal ? ` (signal ${signal})` : ''}`);
+  const failureKind = classifyFailure({
+    status,
+    error: failureNote,
+    stderr: stderrTail,
+    exitCode: code,
+    signal,
+  });
 
   updateTask(id, {
     status,
+    failureKind,
     exitCode: code,
     signal,
     sessionId,
     stopReason,
     usage,
+    modelApplied: acpClient?.modelApplied ?? task.modelApplied ?? null,
+    modelVerified: acpClient?.modelVerified ?? task.modelVerified ?? null,
     finishedAt: new Date().toISOString(),
     durationMs: Math.max(0, Date.now() - startedAtMs),
     error: failureNote,
@@ -252,11 +289,22 @@ async function runAcp() {
       stderrFd,
       log: logLine,
       prompt: task.prompt,
+      images: task.images ?? [],
       sessionId: task.mode === 'resume' ? task.sessionId : null,
       model: task.model,
-      mode: agent.acp?.mode ?? null,
+      mode: readOnly ? agent.readOnly?.acpMode ?? null : agent.acp?.mode ?? null,
+      strictMode: readOnly,
       onSpawn: (client) => {
         acpClient = client;
+        // Record the child id before the handshake so the bridge can reap it
+        // if this runner dies unexpectedly.
+        if (client.pid) {
+          updateTask(id, {
+            childPid: client.pid,
+            childPgid: client.pid,
+            childStartedAt: new Date().toISOString(),
+          });
+        }
       },
       // Persist the session id the moment the server assigns it: even if the
       // run is killed mid-prompt, resume_task can still continue the session.
@@ -271,9 +319,30 @@ async function runAcp() {
         });
         return;
       }
+      if (readOnly && !agent.readOnly?.exec) {
+        finish({
+          error:
+            `ACP handshake failed in read-only mode: ${error.message}; ` +
+            'exec fallback refused because this agent has no read-only exec mode',
+        });
+        return;
+      }
+      if ((task.images?.length ?? 0) > 0 && agent.imageSupport !== 'exec-flag') {
+        finish({
+          error:
+            `ACP handshake failed while carrying ${task.images.length} image(s): ${error.message}; ` +
+            'exec fallback refused because it cannot attach the images',
+        });
+        return;
+      }
       // A fresh task has no session context to preserve.
       logLine(`[acp] ${error.message} — falling back to exec protocol`);
-      updateTask(id, { protocol: 'exec', fallbackFrom: 'acp' });
+      updateTask(id, {
+        protocol: 'exec',
+        fallbackFrom: 'acp',
+        // Keep the recorded command honest: it is the exec command that now runs.
+        command: [task.binPath, ...(task.args ?? [])].join(' '),
+      });
       acpClient = null;
       runExec();
       return;
@@ -293,17 +362,56 @@ async function runAcp() {
 // ---------------------------------------------------------------------------
 
 function runExec() {
+  if (readOnly && !agent.readOnly?.exec) {
+    finish({
+      error: `${agent.label} has no read-only exec mode; refusing to run a read-only task with full access`,
+    });
+    return;
+  }
+  const argvBytes =
+    task.execArgvBytes ??
+    (task.args ?? []).reduce((sum, arg) => sum + Buffer.byteLength(String(arg)) + 1, 0);
+  if (promptVia === 'argv' && argvBytes > MAX_EXEC_ARGV_BYTES) {
+    finish({
+      error:
+        `prompt is too large for the exec command line (${argvBytes} bytes > ${MAX_EXEC_ARGV_BYTES}); ` +
+        'use an ACP agent or shorten the brief',
+    });
+    return;
+  }
+
+  const useStdin = promptVia === 'stdin';
   try {
     child = spawn(task.binPath, task.args, {
       cwd: task.cwd,
       env: childEnv(task.envExtra || {}),
-      stdio: ['ignore', stdoutFd, stderrFd],
+      stdio: [useStdin ? 'pipe' : 'ignore', stdoutFd, stderrFd],
       // Own process group so cancellation can reach the agent's children.
       detached: true,
     });
   } catch (spawnError) {
     finish({ error: `failed to start ${task.binPath}: ${spawnError.message}` });
     return;
+  }
+
+  if (child.pid) {
+    updateTask(id, {
+      childPid: child.pid,
+      childPgid: child.pid,
+      childStartedAt: new Date().toISOString(),
+    });
+  }
+
+  if (useStdin) {
+    try {
+      child.stdin.on('error', () => {
+        // EPIPE when the CLI exits before reading; the close handler decides.
+      });
+      child.stdin.end(task.prompt.endsWith('\n') ? task.prompt : `${task.prompt}\n`);
+    } catch (writeError) {
+      finish({ error: `failed to send the prompt over stdin: ${writeError.message}` });
+      return;
+    }
   }
 
   child.on('error', (spawnError) => {

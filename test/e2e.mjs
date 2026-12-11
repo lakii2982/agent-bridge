@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +11,16 @@ const ROOT = process.env.AB_TEST_ROOT || '/tmp/agent-bridge-test';
 const MOCK_BIN = path.join(ROOT, 'bin');
 const PROJ = path.join(ROOT, 'proj');
 const ACP_FAIL = path.join(ROOT, 'acp-fail');
+const REAL_GIT = fs.existsSync('/usr/bin/git') ? '/usr/bin/git' : null;
+const REAL_GIT_DIR = REAL_GIT ? path.dirname(REAL_GIT) : null;
+const IMG = path.join(ROOT, 'pixel.png');
+fs.writeFileSync(
+  IMG,
+  Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    'base64',
+  ),
+);
 
 // The usage helpers read the mock store in this process as well as in the bridge.
 process.env.AGENT_BRIDGE_HOME = path.join(ROOT, 'state');
@@ -183,20 +193,35 @@ try {
   console.log('\n[1] MCP handshake');
   const init = await rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
   check(init.result?.serverInfo?.name === 'agent-bridge', 'initialize returns serverInfo', init.result);
-  check(init.result?.serverInfo?.version === '0.7.1', 'initialize reports bridge version 0.7.1', init.result?.serverInfo);
+  // Keep the assertion tied to the release under test without hard-coding it.
+  const pkg = JSON.parse(fs.readFileSync(path.join(PLUGIN, 'package.json'), 'utf8'));
+  check(init.result?.serverInfo?.version === pkg.version, `initialize reports bridge version ${pkg.version}`, init.result?.serverInfo);
   check(init.result?.protocolVersion === '2024-11-05', 'protocolVersion echoed');
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
 
   const list = await rpc('tools/list', {});
   const names = (list.result?.tools ?? []).map((t) => t.name).sort();
-  check(names.length === 8, `tools/list exposes 8 tools (got ${names.length})`, names);
+  check(names.length === 9, `tools/list exposes 9 tools (got ${names.length})`, names);
   check(
-    names.includes('delegate_task') && names.includes('resume_task') && names.includes('usage_report'),
+    names.includes('delegate_task') && names.includes('resume_task') &&
+      names.includes('usage_report') && names.includes('cleanup_tasks'),
     'expected tool names present',
   );
 
   const ping = await rpc('ping', {});
   check(Boolean(ping.result), 'ping responds');
+
+  const versionBridge = connectBridge();
+  try {
+    const newer = await versionBridge.rpc('initialize', { protocolVersion: '2025-06-18' });
+    check(
+      newer.result?.protocolVersion === '2024-11-05',
+      'initialize reports the protocol version this server actually implements',
+      newer.result?.protocolVersion,
+    );
+  } finally {
+    versionBridge.close();
+  }
 
   console.log('\n[2] list_agents (probe)');
   const agents = await tool('list_agents', { probe: true });
@@ -275,6 +300,16 @@ try {
   check(!codexResult.payload.result.includes('turn.completed'), 'only agent message kept, not raw JSON');
   const codexUsage = normalizeUsage(codexResult.payload.usage);
   check(codexUsage?.input === 10 && codexUsage.total === 15, 'Codex turn.completed usage is normalized', codexUsage);
+  const stringUsage = normalizeUsage({ input_tokens: '10', output_tokens: '5' });
+  check(stringUsage?.input === 10 && stringUsage.total === 15, 'stringified vendor counters are normalized', stringUsage);
+  const codexJson = readTaskJson(codexId);
+  check(
+    codexJson.promptVia === 'stdin' &&
+      !codexJson.args.includes('refactor the parser') &&
+      codexJson.args[codexJson.args.length - 1] === '-',
+    'Codex receives the prompt over stdin, not argv',
+    codexJson.args,
+  );
 
   const codexResume = await tool('resume_task', { task_id: codexId, prompt: 'now add tests' });
   check(!codexResume.isError, 'resume_task accepted', codexResume.payload);
@@ -291,6 +326,25 @@ try {
     codexResumeArgs,
   );
 
+  console.log('\n[3b] resume inherits agent_name, extra_args and timeout');
+  const inheritTask = await tool('delegate_task', {
+    agent: 'codex', prompt: 'inherit metadata', cwd: PROJ,
+    agent_name: 'named-worker', extra_args: ['--mock-flag'], timeout_ms: 20000,
+  });
+  const inheritDone = await waitDone(inheritTask.payload.task_id);
+  check(inheritDone.status === 'succeeded', 'metadata task succeeded', inheritDone);
+  const inheritResume = await tool('resume_task', { task_id: inheritTask.payload.task_id, prompt: 'continue' });
+  const inheritResumeDone = await waitDone(inheritResume.payload.task_id);
+  check(inheritResumeDone.status === 'succeeded', 'metadata resume succeeded', inheritResumeDone);
+  const inheritJson = readTaskJson(inheritResume.payload.task_id);
+  check(
+    inheritJson.agentName === 'named-worker' &&
+      inheritJson.extraArgs.includes('--mock-flag') &&
+      inheritJson.timeoutMs === 20000,
+    'resume carries the parent agent_name, extra_args and timeout',
+    inheritJson,
+  );
+
   console.log('\n[4] claude (exec): JSON result, stream-json resume, and CLI error');
   fs.rmSync(GIT_LOG, { force: true });
   const claudeTask = await tool('delegate_task', {
@@ -303,9 +357,15 @@ try {
   const claudeDone = await waitDone(claudeId);
   check(claudeDone.status === 'succeeded' && claudeDone.protocol === 'exec', 'claude task succeeded over exec', claudeDone);
   check(claudeDone.session_id === 'claude-sess-001', 'claude session id captured', claudeDone.session_id);
-  const claudeArgs = readTaskJson(claudeId).args;
+  const claudeJson = readTaskJson(claudeId);
+  const claudeArgs = claudeJson.args;
   check(claudeArgs[claudeArgs.indexOf('--output-format') + 1] === 'json', 'claude defaults to JSON output', claudeArgs);
   check(claudeArgs.includes('--dangerously-skip-permissions'), 'claude launches in unattended mode', claudeArgs);
+  check(
+    claudeJson.promptVia === 'stdin' && !claudeArgs.includes('review the parser'),
+    'Claude receives the prompt over stdin, not argv',
+    { args: claudeArgs, promptVia: claudeJson.promptVia },
+  );
   check(
     claudeArgs[claudeArgs.indexOf('--model') + 1] === 'sonnet' &&
       claudeArgs[claudeArgs.indexOf('--agent') + 1] === 'reviewer' &&
@@ -362,6 +422,170 @@ try {
   check(claudeFailedResult.session_id === 'claude-err-1', 'claude failure preserves its session ID', claudeFailedResult.session_id);
   check(claudeFailedResult.usage?.input_tokens === 0 && claudeFailedResult.usage?.output_tokens === 0, 'claude failure preserves zero token usage', claudeFailedResult.usage);
 
+  console.log('\n[4b] read-only permission is enforced per vendor');
+  const roCodex = await tool('delegate_task', {
+    agent: 'codex', prompt: 'read only codex', cwd: PROJ, permission: 'read-only',
+  });
+  const roCodexDone = await waitDone(roCodex.payload.task_id);
+  check(roCodexDone.status === 'succeeded' && roCodexDone.permission === 'read-only', 'codex read-only task succeeded', roCodexDone);
+  const roCodexArgs = readTaskJson(roCodex.payload.task_id).args;
+  check(
+    roCodexArgs.includes('--sandbox') && roCodexArgs[roCodexArgs.indexOf('--sandbox') + 1] === 'read-only',
+    'codex read-only uses --sandbox read-only',
+    roCodexArgs,
+  );
+
+  const roClaude = await tool('delegate_task', {
+    agent: 'claude', prompt: 'read only claude', cwd: PROJ, permission: 'read-only',
+  });
+  const roClaudeDone = await waitDone(roClaude.payload.task_id);
+  check(roClaudeDone.status === 'succeeded', 'claude read-only task succeeded', roClaudeDone);
+  const roClaudeArgs = readTaskJson(roClaude.payload.task_id).args;
+  check(
+    roClaudeArgs.includes('--permission-mode') &&
+      roClaudeArgs[roClaudeArgs.indexOf('--permission-mode') + 1] === 'plan' &&
+      !roClaudeArgs.includes('--dangerously-skip-permissions'),
+    'claude read-only uses --permission-mode plan instead of full autonomy',
+    roClaudeArgs,
+  );
+
+  const roKimi = await tool('delegate_task', {
+    agent: 'kimi', prompt: 'read only kimi', cwd: PROJ, permission: 'read-only',
+  });
+  const roKimiDone = await waitDone(roKimi.payload.task_id);
+  check(roKimiDone.status === 'succeeded', 'kimi read-only task succeeded through ACP plan mode', roKimiDone);
+  const roKimiLog = await tool('task_log', { task_id: roKimi.payload.task_id, stream: 'stderr', tail_lines: 50 });
+  check(roKimiLog.payload.text.includes('set_mode:plan'), 'kimi read-only negotiates the plan mode', roKimiLog.payload.text);
+
+  const roAgents = await tool('list_agents', {});
+  const roByAgent = Object.fromEntries(roAgents.payload.agents.map((a) => [a.agent, a.read_only]));
+  check(
+    roByAgent.codex?.supported && roByAgent.claude?.supported &&
+      roByAgent.kimi?.supported && roByAgent.antigravity?.supported &&
+      roByAgent.opencode?.supported && roByAgent.dsh?.supported === false &&
+      /no enforceable read-only/.test(roByAgent.dsh?.note ?? ''),
+    'list_agents reports read-only support honestly per vendor',
+    roByAgent,
+  );
+  const roDsh = await tool('delegate_task', {
+    agent: 'dsh', prompt: 'read only dsh', cwd: PROJ, permission: 'read-only',
+  });
+  check(
+    roDsh.isError && /cannot enforce read-only/.test(roDsh.text),
+    'read-only on an unsupported agent is rejected before spawning',
+    roDsh.text,
+  );
+
+  console.log('\n[4c] model validation, read-only refusal and argv limits');
+  const badModel = await tool('delegate_task', {
+    agent: 'kimi', prompt: 'bad model', cwd: PROJ, model: 'missing-model',
+  });
+  const badModelDone = await waitDone(badModel.payload.task_id);
+  check(
+    badModelDone.status === 'failed' &&
+      badModelDone.failure_kind === 'model' &&
+      /not offered/.test(badModelDone.error ?? ''),
+    'an ACP model mismatch fails instead of silently using the default',
+    badModelDone,
+  );
+
+  const noPlan = await tool('delegate_task', {
+    agent: 'kimi', prompt: 'no plan mode', cwd: PROJ,
+    permission: 'read-only', extra_args: ['--no-plan'],
+  });
+  const noPlanDone = await waitDone(noPlan.payload.task_id);
+  check(
+    noPlanDone.status === 'failed' &&
+      noPlanDone.failure_kind === 'capability' &&
+      /read-only requires session mode "plan"/.test(noPlanDone.error ?? ''),
+    'read-only fails when the server does not offer plan mode',
+    noPlanDone,
+  );
+
+  fs.mkdirSync(ACP_FAIL, { recursive: true });
+  const roFallback = await tool('delegate_task', {
+    agent: 'kimi', prompt: 'read-only handshake failure', cwd: ACP_FAIL, permission: 'read-only',
+  });
+  const roFallbackDone = await waitDone(roFallback.payload.task_id);
+  check(
+    roFallbackDone.status === 'failed' &&
+      roFallbackDone.failure_kind === 'capability' &&
+      /exec fallback refused because this agent has no read-only exec mode/.test(roFallbackDone.error ?? ''),
+    'read-only refuses an exec fallback it cannot enforce',
+    roFallbackDone,
+  );
+
+  const execOnlyBridge = connectBridge({ AGENT_BRIDGE_PROTOCOL: 'exec' });
+  try {
+    await execOnlyBridge.rpc('initialize', { protocolVersion: '2024-11-05' });
+    const huge = await execOnlyBridge.tool('delegate_task', {
+      agent: 'kimi', prompt: 'x'.repeat(120 * 1024), cwd: PROJ,
+    });
+    check(
+      huge.isError && /too large for the .* exec command line/.test(huge.text),
+      'an oversized argv prompt is rejected with an actionable error',
+      huge.text,
+    );
+  } finally {
+    execOnlyBridge.close();
+  }
+
+  console.log('\n[4d] image attachments');
+  const codexImg = await tool('delegate_task', {
+    agent: 'codex', prompt: 'look at the image', cwd: PROJ, images: [IMG],
+  });
+  const codexImgDone = await waitDone(codexImg.payload.task_id);
+  check(codexImgDone.status === 'succeeded' && codexImgDone.image_count === 1, 'codex image task succeeded', codexImgDone);
+  const codexImgArgs = readTaskJson(codexImg.payload.task_id).args;
+  check(
+    codexImgArgs.includes('--image') &&
+      codexImgArgs[codexImgArgs.indexOf('--image') + 1] === IMG,
+    'codex receives --image for the attachment',
+    codexImgArgs,
+  );
+
+  const kimiImg = await tool('delegate_task', {
+    agent: 'kimi', prompt: 'describe the image', cwd: PROJ, images: [IMG],
+  });
+  const kimiImgDone = await waitDone(kimiImg.payload.task_id);
+  const kimiImgResult = await tool('task_result', { task_id: kimiImg.payload.task_id });
+  check(
+    kimiImgDone.status === 'succeeded' && kimiImgResult.payload.result.includes('[img:1]'),
+    'ACP agent receives an image content block',
+    kimiImgResult.payload.result,
+  );
+  check(readTaskJson(kimiImg.payload.task_id).images?.length === 1, 'task.json records the attachment', readTaskJson(kimiImg.payload.task_id).images);
+
+  const kimiNoImage = await tool('delegate_task', {
+    agent: 'kimi', prompt: 'image capability required', cwd: PROJ, images: [IMG], extra_args: ['--no-image'],
+  });
+  const kimiNoImageDone = await waitDone(kimiNoImage.payload.task_id);
+  check(
+    kimiNoImageDone.status === 'failed' &&
+      kimiNoImageDone.failure_kind === 'capability' &&
+      /does not advertise image prompt support/.test(kimiNoImageDone.error ?? ''),
+    'an agent without image capability fails instead of dropping the attachment',
+    kimiNoImageDone,
+  );
+
+  const dshImg = await tool('delegate_task', {
+    agent: 'dsh', prompt: 'describe the image', cwd: PROJ, images: [IMG],
+  });
+  check(dshImg.isError && /does not support image attachments/.test(dshImg.text), 'unsupported image agent is rejected up front', dshImg.text);
+  const claudeImg = await tool('delegate_task', {
+    agent: 'claude', prompt: 'describe the image', cwd: PROJ, images: [IMG],
+  });
+  check(claudeImg.isError && /does not support image attachments/.test(claudeImg.text), 'claude exec path rejects images', claudeImg.text);
+
+  const agentImages = await tool('list_agents', {});
+  const imgByAgent = Object.fromEntries(agentImages.payload.agents.map((a) => [a.agent, a.images?.supported]));
+  check(
+    imgByAgent.codex && imgByAgent.kimi && imgByAgent.antigravity &&
+      imgByAgent.opencode && imgByAgent.claude === false && imgByAgent.dsh === false,
+    'list_agents reports image support honestly',
+    imgByAgent,
+  );
+
   console.log('\n[5] kimi over ACP: prompt -> permission auto-approve -> resume via session/load');
   const kimiTask = await tool('delegate_task', { agent: 'kimi', prompt: 'analyse the repo', cwd: PROJ, model: 'mock-large' });
   check(!kimiTask.isError, 'kimi ACP delegation accepted', kimiTask.payload);
@@ -414,6 +638,61 @@ try {
   check(failedResumeJson.protocol === 'acp' && !Object.hasOwn(failedResumeJson, 'fallbackFrom'),
     'failed resume stays on ACP with no fallback recorded', failedResumeJson);
 
+  const kimiResumeLog = await tool('task_log', { task_id: kimiResume.payload.task_id, stream: 'stderr', tail_lines: 50 });
+  check(
+    kimiResumeLog.payload.text.includes('set_config:model=mock-large'),
+    'resume captures load-response configOptions and reapplies the model',
+    kimiResumeLog.payload.text,
+  );
+  const kimiResumedJson = readTaskJson(kimiResume.payload.task_id);
+  check(
+    kimiResumedJson.modelApplied === 'mock-large' && kimiResumedJson.modelVerified === true,
+    'resumed task records the applied and verified model',
+    { applied: kimiResumedJson.modelApplied, verified: kimiResumedJson.modelVerified },
+  );
+
+  console.log('\n[5b] ACP stop reasons and the session/resume branch');
+  for (const [marker, expected] of [
+    ['__STOP_MAX_TOKENS__', 'failed'],
+    ['__STOP_REFUSAL__', 'failed'],
+    ['__STOP_CANCELLED__', 'canceled'],
+    ['__STOP_UNKNOWN__', 'failed'],
+  ]) {
+    const stopTask = await tool('delegate_task', { agent: 'kimi', prompt: `stop ${marker}`, cwd: PROJ });
+    const stopDone = await waitDone(stopTask.payload.task_id);
+    check(
+      stopDone.status === expected && stopDone.failure_kind === (expected === 'canceled' ? 'canceled' : 'unknown'),
+      `stopReason ${marker} maps to ${expected}`,
+      stopDone,
+    );
+    if (expected === 'failed') {
+      check(/stopReason/.test(stopDone.error ?? ''), `failure explains ${marker}`, stopDone.error);
+    }
+  }
+
+  const resumeOnlyTask = await tool('delegate_task', {
+    agent: 'kimi', prompt: 'resume-only session', cwd: PROJ, extra_args: ['--resume-only'],
+  });
+  const resumeOnlyDone = await waitDone(resumeOnlyTask.payload.task_id);
+  check(resumeOnlyDone.status === 'succeeded', 'session/new works without loadSession capability', resumeOnlyDone);
+  const resumeOnlyFollowup = await tool('resume_task', {
+    task_id: resumeOnlyTask.payload.task_id, prompt: 'resume-only followup', model: 'mock-large',
+  });
+  const resumeOnlyFollowupDone = await waitDone(resumeOnlyFollowup.payload.task_id);
+  check(
+    resumeOnlyFollowupDone.status === 'succeeded' &&
+      resumeOnlyFollowupDone.session_id === resumeOnlyDone.session_id,
+    'session/resume fallback continues the same session',
+    resumeOnlyFollowupDone,
+  );
+  const resumeOnlyLog = await tool('task_log', { task_id: resumeOnlyFollowup.payload.task_id, stream: 'stderr', tail_lines: 50 });
+  check(
+    resumeOnlyLog.payload.text.includes('session/resumed') &&
+      resumeOnlyLog.payload.text.includes('set_config:model=mock-large'),
+    'session/resume path is exercised and the model is applied',
+    resumeOnlyLog.payload.text,
+  );
+
   console.log('\n[6] opencode + antigravity + dsh over ACP, in parallel');
   const [openTask, agyTask, dshTask] = await Promise.all([
     tool('delegate_task', { agent: 'opencode', prompt: 'fix the failing test', cwd: PROJ }),
@@ -451,7 +730,11 @@ try {
   const dshJson = readTaskJson(dshTask.payload.task_id);
   check(JSON.stringify(dshJson.acpArgs) === JSON.stringify(['--profile', 'acp']), 'dsh launches its acp profile', dshJson.acpArgs);
   const dshUsage = normalizeUsage(dshResult.payload.usage);
-  check(dshUsage?.total === 34006, 'DSH captures the usage_update sent after the turn response', dshUsage);
+  check(
+    dshUsage?.context === 34006 && dshUsage?.total === 120,
+    'DSH keeps billed tokens and late context occupancy as separate usage fields',
+    dshUsage,
+  );
 
   const dshResume = await tool('resume_task', { task_id: dshTask.payload.task_id, prompt: 'revisit the changelog' });
   check(!dshResume.isError, 'DSH ACP resume is accepted', dshResume.payload);
@@ -469,6 +752,58 @@ try {
     execBridge.close();
   }
 
+  console.log('\n[6b] concurrency cap and worktree isolation');
+  const capBridge = connectBridge({ AGENT_BRIDGE_MAX_CONCURRENCY: '1' });
+  try {
+    await capBridge.rpc('initialize', { protocolVersion: '2024-11-05' });
+    const holding = await capBridge.tool('delegate_task', { agent: 'codex', prompt: 'hold __SLEEP__', cwd: PROJ });
+    check(!holding.isError, 'first task under the cap accepted', holding.payload);
+    const rejected = await capBridge.tool('delegate_task', { agent: 'codex', prompt: 'second task', cwd: PROJ });
+    check(rejected.isError && /limit/.test(rejected.text), 'per-agent concurrency cap rejects the second task', rejected.text);
+    const canceledHold = await capBridge.tool('cancel_task', { task_id: holding.payload.task_id });
+    check(canceledHold.payload.signaled === true, 'holding task can still be canceled', canceledHold.payload);
+    await waitDoneOn(capBridge, holding.payload.task_id);
+  } finally {
+    capBridge.close();
+  }
+
+  if (REAL_GIT) {
+    const repo = path.join(ROOT, 'worktree-repo');
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.mkdirSync(repo, { recursive: true });
+    const git = (...args) => execFileSync(REAL_GIT, ['-C', repo, ...args], { encoding: 'utf8' });
+    execFileSync(REAL_GIT, ['init', '-q', repo]);
+    git('config', 'user.email', 'test@example.com');
+    git('config', 'user.name', 'Test');
+    fs.writeFileSync(path.join(repo, 'seed.txt'), 'seed\n');
+    git('add', 'seed.txt');
+    git('commit', '-qm', 'seed');
+
+    const wtBridge = connectBridge({ PATH: `${REAL_GIT_DIR}:${env.PATH}` });
+    try {
+      await wtBridge.rpc('initialize', { protocolVersion: '2024-11-05' });
+      const wt = await wtBridge.tool('delegate_task', {
+        agent: 'codex', prompt: 'worktree task', cwd: repo, worktree: true,
+      });
+      check(!wt.isError, 'worktree delegation accepted', wt.payload);
+      const wtDone = await waitDoneOn(wtBridge, wt.payload.task_id);
+      check(wtDone.status === 'succeeded', 'worktree task succeeded', wtDone);
+      const wtJson = readTaskJson(wt.payload.task_id);
+      check(
+        wtJson.worktreePath &&
+          wtJson.cwd === wtJson.worktreePath &&
+          wtJson.repo === repo &&
+          fs.existsSync(wtJson.worktreePath),
+        'task runs in a dedicated git worktree',
+        { cwd: wtJson.cwd, repo: wtJson.repo, worktree: wtJson.worktreePath },
+      );
+      check(git('status', '--porcelain').trim() === '', 'the source repo is untouched by the delegation', git('status', '--porcelain'));
+      execFileSync(REAL_GIT, ['-C', repo, 'worktree', 'remove', '--force', wtJson.worktreePath], { encoding: 'utf8' });
+    } finally {
+      wtBridge.close();
+    }
+  }
+
   console.log('\n[7] ACP handshake failure falls back to exec');
   fs.mkdirSync(ACP_FAIL, { recursive: true });
   const fbTask = await tool('delegate_task', { agent: 'kimi', prompt: 'analyse anyway', cwd: ACP_FAIL });
@@ -480,7 +815,11 @@ try {
   const fbLog = await tool('task_log', { task_id: fbTask.payload.task_id, stream: 'stdout', tail_lines: 50 });
   check(fbLog.payload.text.includes('falling back to exec'), 'fallback is logged', fbLog.payload.text);
   const fbJson = readTaskJson(fbTask.payload.task_id);
-  check(fbJson.protocol === 'exec' && fbJson.fallbackFrom === 'acp', 'task.json records the fallback', { protocol: fbJson.protocol, fallbackFrom: fbJson.fallbackFrom });
+  check(
+    fbJson.protocol === 'exec' && fbJson.fallbackFrom === 'acp' && fbJson.command.includes('analyse anyway'),
+    'task.json records the fallback and the command that actually ran',
+    { protocol: fbJson.protocol, fallbackFrom: fbJson.fallbackFrom, command: fbJson.command },
+  );
 
   const agy = getAgent('antigravity');
   const agyError = agy.parse({ stdout: '{"type":"result","status":"ERROR","error_message":"quota exhausted"}' });
@@ -502,6 +841,37 @@ try {
   check(agyFailed.error?.includes('quota exhausted'), 'Antigravity failure explains the CLI error', agyFailed.error);
   const { payload: agyFailedResult } = await tool('task_result', { task_id: agyFailure.payload.task_id });
   check(agyFailedResult.result?.trim() === 'quota exhausted', 'Antigravity result contains the quota message only', agyFailedResult.result);
+
+  console.log('\n[7b] MCP notifications/cancelled aborts a task_result wait');
+  const waitTask = await tool('delegate_task', { agent: 'codex', prompt: 'long wait __SLEEP__', cwd: PROJ });
+  await sleep(800);
+  const waitRequestId = nextId++;
+  const waitResponse = new Promise((resolve, reject) => {
+    pending.set(waitRequestId, { resolve, reject });
+    setTimeout(() => {
+      if (pending.has(waitRequestId)) {
+        pending.delete(waitRequestId);
+        reject(new Error('task_result wait was not cancelled'));
+      }
+    }, 15000);
+  });
+  child.stdin.write(JSON.stringify({
+    jsonrpc: '2.0', id: waitRequestId, method: 'tools/call',
+    params: { name: 'task_result', arguments: { task_id: waitTask.payload.task_id, wait_ms: 10000 } },
+  }) + '\n');
+  await sleep(300);
+  child.stdin.write(JSON.stringify({
+    jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: waitRequestId },
+  }) + '\n');
+  const waitMessage = await waitResponse;
+  const waitPayload = JSON.parse(waitMessage.result?.content?.[0]?.text ?? '{}');
+  check(
+    waitPayload.canceled_by_client === true && waitPayload.still_running === true,
+    'notifications/cancelled ends the wait without cancelling the task',
+    waitPayload,
+  );
+  await tool('cancel_task', { task_id: waitTask.payload.task_id });
+  await waitDone(waitTask.payload.task_id);
 
   console.log('\n[8] cancel running tasks (exec + ACP)');
   const slow = await tool('delegate_task', { agent: 'codex', prompt: 'long job __SLEEP__', cwd: PROJ });
@@ -545,6 +915,8 @@ try {
   check(badAgent.isError === true, 'unknown agent rejected', badAgent.text);
   const badCwd = await tool('delegate_task', { agent: 'codex', prompt: 'x', cwd: path.join(ROOT, 'definitely-missing-dir') });
   check(badCwd.isError === true && /cwd does not exist/.test(badCwd.text), 'missing cwd rejected', badCwd.text);
+  const relativeCwd = await tool('delegate_task', { agent: 'codex', prompt: 'x', cwd: 'relative/path' });
+  check(relativeCwd.isError === true && /cwd must be an absolute path/.test(relativeCwd.text), 'relative cwd rejected', relativeCwd.text);
   const noPrompt = await tool('delegate_task', { agent: 'codex', prompt: '' });
   check(noPrompt.isError === true, 'empty prompt rejected', noPrompt.text);
   const missingTask = await tool('task_status', { task_id: 't_nope' });
@@ -566,6 +938,14 @@ try {
     statuses.payload.count === Math.min(createdTaskIds.size, 20) &&
       listedIds.size === statuses.payload.count && [...listedIds].every((id) => createdTaskIds.has(id)),
     'task list contains the delegated and resumed tasks up to its limit', statuses.payload,
+  );
+  const page = await tool('task_status', { limit: 5, offset: 2 });
+  check(
+    page.payload.count <= 5 && page.payload.limit === 5 && page.payload.offset === 2 &&
+      JSON.stringify(page.payload.tasks.map((t) => t.task_id)) ===
+        JSON.stringify(statuses.payload.tasks.slice(2, 7).map((t) => t.task_id)),
+    'task_status supports pagination without changing the default listing',
+    page.payload,
   );
   const log = await tool('task_log', { task_id: codexId, stream: 'stderr', tail_lines: 10 });
   check(log.payload.text.includes('codex progress noise'), 'stderr log readable', log.payload.text);
@@ -630,7 +1010,12 @@ try {
   check(kimiRep?.tasks_missing_usage === tasksFor('kimi').length - usageFor('kimi').length,
     'kimi counts tasks without usage separately', kimiRep);
   const agyRep = rep.payload.agents.find((a) => a.agent === 'antigravity');
-  check(agyRep?.usage?.total === tokensFor('antigravity', 'total') + 34006, 'context-window usage (used/size) falls back to total', agyRep?.usage);
+  check(
+    agyRep?.usage?.total === tokensFor('antigravity', 'total') &&
+      agyRep?.context_usage?.context === 34006,
+    'context-window usage (used/size) is reported separately, not as billing tokens',
+    { usage: agyRep?.usage, context: agyRep?.context_usage },
+  );
   const claudeRep = rep.payload.agents.find((a) => a.agent === 'claude');
   const claudeRuns = tasksFor('claude');
   check(
@@ -648,6 +1033,11 @@ try {
     normalizeUsage(claudeFailedResult.usage)?.total === 0 &&
       claudeRep?.usage_tasks === usageFor('claude').length && claudeRep.tasks_missing_usage === claudeRuns.length - usageFor('claude').length,
     'zero token usage counts as reported usage', claudeRep,
+  );
+  check(
+    (claudeRep?.failure_kinds?.auth ?? 0) >= 1 && claudeRep?.top_failure_kind === 'auth',
+    'usage_report groups failures by kind and names the top one',
+    { kinds: claudeRep?.failure_kinds, top: claudeRep?.top_failure_kind },
   );
   check(rep.payload.notes?.some((n) => n.includes('no usage data')), 'missing-usage note present', rep.payload.notes);
 
@@ -667,9 +1057,10 @@ try {
   const repDsh = await tool('usage_report', { agent: 'dsh' });
   check(repDsh.payload.agents?.length === 1, 'agent filter narrows the report', repDsh.payload.agents);
   check(
-    repDsh.payload.agents[0]?.usage?.total === tokensFor('dsh', 'total'),
-    'usage_update sent after the turn response is still captured (late-usage fallback)',
-    repDsh.payload.agents[0]?.usage,
+    repDsh.payload.agents[0]?.usage?.total === tokensFor('dsh', 'total') &&
+      repDsh.payload.agents[0]?.context_usage?.context === tokensFor('dsh', 'context'),
+    'late usage_update is merged, keeping billing and context separately',
+    { usage: repDsh.payload.agents[0]?.usage, context: repDsh.payload.agents[0]?.context_usage },
   );
   const repBad = await tool('usage_report', { agent: 'nope' });
   check(repBad.isError === true, 'unknown agent rejected', repBad.text);
@@ -679,6 +1070,18 @@ try {
   check(codexQuota?.quota_hint?.tasks === codexRep?.tasks && codexQuota?.quota_hint?.usage?.total === codexRep?.usage?.total,
     'list_agents carries the 7-day quota hint', codexQuota?.quota_hint);
   check(typeof codexQuota?.quota_hint?.failure_rate === 'number', 'quota hint exposes failure rate', codexQuota?.quota_hint);
+  check(
+    codexQuota?.recent_usage?.kind === 'task-history' &&
+      codexQuota?.quota_hint?.deprecated_alias_of === 'recent_usage',
+    'recent_usage is the honest name; quota_hint remains a documented alias',
+    { recent: codexQuota?.recent_usage, quota: codexQuota?.quota_hint },
+  );
+  const claudeQuota = agentsQuota.payload.agents.find((a) => a.agent === 'claude');
+  check(
+    claudeQuota?.recent_usage?.top_failure_kind === 'auth',
+    'recent_usage surfaces the top failure kind for routing',
+    claudeQuota?.recent_usage,
+  );
   const shortQuota = quotaHints({ days: 2 }).codex;
   check(shortQuota?.tasks === codexRep?.tasks - 1 && / in 2d\b/.test(shortQuota?.hint ?? ''),
     'quota hint displays the requested window', shortQuota);
@@ -721,6 +1124,143 @@ try {
   check(preview.payload.result_preview?.trimEnd().endsWith(previewTail), 'task_status preview shows the tail of the answer', preview.payload.result_preview);
   check(!preview.payload.result_preview?.includes(previewHead), 'task_status preview does not show the head', preview.payload.result_preview);
   check((preview.payload.result_preview?.length ?? 0) <= 800, 'task_status preview stays within 800 chars', preview.payload.result_preview?.length);
+
+  seedTask('t_large_result', { agent: 'codex' });
+  fs.writeFileSync(
+    path.join(ROOT, 'state/tasks', 't_large_result', 'result.md'),
+    `${'y'.repeat(4_500_000)}\n`,
+  );
+  const large = await tool('task_result', { task_id: 't_large_result', full: true });
+  check(
+    large.payload.truncated === true &&
+      large.payload.result_bytes_on_disk > 4_000_000 &&
+      large.payload.result.length <= 4_000_000,
+    'a result over 4 MB reports truncation instead of silently tailing',
+    { truncated: large.payload.truncated, bytes: large.payload.result_bytes_on_disk, chars: large.payload.result.length },
+  );
+
+  console.log('\n[12b] cleanup_tasks retention');
+  const cleanHome = path.join(ROOT, 'cleanstate');
+  const cleanWork = path.join(ROOT, 'cleanwork');
+  const seedClean = (id, patch) => {
+    const dir = path.join(cleanHome, 'tasks', id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'task.json'), JSON.stringify({ id, agent: 'codex', ...patch }, null, 2));
+  };
+  const oldAt = new Date(Date.now() - 40 * 86400000).toISOString();
+  const runningHolder = spawn('sleep', ['30'], { stdio: 'ignore' });
+  seedClean('t_clean_old', { status: 'succeeded', createdAt: oldAt, updatedAt: oldAt });
+  seedClean('t_clean_recent', { status: 'succeeded', createdAt: new Date().toISOString() });
+  seedClean('t_clean_running', {
+    status: 'running',
+    createdAt: oldAt,
+    runnerPid: runningHolder.pid,
+    runnerStartedAt: new Date().toISOString(),
+  });
+  const cleanBridge = connectBridge({ AGENT_BRIDGE_HOME: cleanHome, AGENT_BRIDGE_WORK: cleanWork });
+  try {
+    await cleanBridge.rpc('initialize', { protocolVersion: '2024-11-05' });
+    const dry = await cleanBridge.tool('cleanup_tasks', { older_than_days: 30 });
+    check(
+      dry.payload.dry_run === true && dry.payload.matched === 1 &&
+        dry.payload.skipped_running.includes('t_clean_running') &&
+        fs.existsSync(path.join(cleanHome, 'tasks', 't_clean_old')),
+      'cleanup defaults to a dry run and never touches running tasks',
+      dry.payload,
+    );
+    const removed = await cleanBridge.tool('cleanup_tasks', { older_than_days: 30, dry_run: false });
+    check(
+      removed.payload.removed === 1 &&
+        !fs.existsSync(path.join(cleanHome, 'tasks', 't_clean_old')) &&
+        fs.existsSync(path.join(cleanHome, 'tasks', 't_clean_recent')) &&
+        fs.existsSync(path.join(cleanHome, 'tasks', 't_clean_running')),
+      'cleanup removes only old terminal tasks',
+      removed.payload,
+    );
+  } finally {
+    cleanBridge.close();
+    try { runningHolder.kill('SIGKILL'); } catch { /* gone */ }
+  }
+
+  const retentionHome = path.join(ROOT, 'retentionstate');
+  const seedRetention = (id, createdAt) => {
+    const dir = path.join(retentionHome, 'tasks', id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'task.json'), JSON.stringify({
+      id, agent: 'codex', status: 'succeeded', createdAt, updatedAt: createdAt,
+    }, null, 2));
+  };
+  seedRetention('t_retention_old', oldAt);
+  seedRetention('t_retention_new', new Date().toISOString());
+  const retentionBridge = connectBridge({
+    AGENT_BRIDGE_HOME: retentionHome,
+    AGENT_BRIDGE_WORK: path.join(ROOT, 'retentionwork'),
+    AGENT_BRIDGE_RETENTION_DAYS: '30',
+  });
+  try {
+    await retentionBridge.rpc('initialize', { protocolVersion: '2024-11-05' });
+    await sleep(2200);
+    check(
+      !fs.existsSync(path.join(retentionHome, 'tasks', 't_retention_old')) &&
+        fs.existsSync(path.join(retentionHome, 'tasks', 't_retention_new')),
+      'AGENT_BRIDGE_RETENTION_DAYS applies cleanup at startup',
+      fs.readdirSync(path.join(retentionHome, 'tasks')),
+    );
+  } finally {
+    retentionBridge.close();
+  }
+
+  if (REAL_GIT) {
+    const wtCleanRepo = path.join(ROOT, 'wt-clean-repo');
+    const wtCleanTree = path.join(ROOT, 'wt-clean-tree');
+    fs.rmSync(wtCleanRepo, { recursive: true, force: true });
+    fs.rmSync(wtCleanTree, { recursive: true, force: true });
+    fs.mkdirSync(wtCleanRepo, { recursive: true });
+    const gitRepo = (...args) => execFileSync(REAL_GIT, ['-C', wtCleanRepo, ...args], { encoding: 'utf8' });
+    execFileSync(REAL_GIT, ['init', '-q', wtCleanRepo]);
+    gitRepo('config', 'user.email', 'test@example.com');
+    gitRepo('config', 'user.name', 'Test');
+    fs.writeFileSync(path.join(wtCleanRepo, 'seed.txt'), 'seed\n');
+    gitRepo('add', 'seed.txt');
+    gitRepo('commit', '-qm', 'seed');
+    execFileSync(REAL_GIT, ['-C', wtCleanRepo, 'worktree', 'add', '--detach', wtCleanTree, 'HEAD'], { encoding: 'utf8' });
+    fs.writeFileSync(path.join(wtCleanTree, 'dirty.txt'), 'uncommitted work\n');
+
+    const wtCleanState = path.join(ROOT, 'wt-clean-state');
+    const wtTaskId = 't_wt_clean';
+    const wtTaskDir = path.join(wtCleanState, 'tasks', wtTaskId);
+    fs.mkdirSync(wtTaskDir, { recursive: true });
+    fs.writeFileSync(path.join(wtTaskDir, 'task.json'), JSON.stringify({
+      id: wtTaskId, agent: 'codex', status: 'succeeded', createdAt: oldAt,
+      cwd: wtCleanTree, repo: wtCleanRepo, worktreePath: wtCleanTree,
+    }, null, 2));
+
+    const wtCleanBridge = connectBridge({ AGENT_BRIDGE_HOME: wtCleanState, AGENT_BRIDGE_WORK: path.join(ROOT, 'wt-clean-work') });
+    try {
+      await wtCleanBridge.rpc('initialize', { protocolVersion: '2024-11-05' });
+      const kept = await wtCleanBridge.tool('cleanup_tasks', { older_than_days: 1, dry_run: false });
+      check(
+        kept.payload.removed === 0 &&
+          kept.payload.skipped_worktrees.some((entry) => entry.task_id === wtTaskId) &&
+          fs.existsSync(path.join(wtTaskDir, 'task.json')) &&
+          fs.existsSync(path.join(wtCleanTree, 'dirty.txt')),
+        'cleanup keeps a dirty worktree and its task directory by default',
+        kept.payload,
+      );
+      const forced = await wtCleanBridge.tool('cleanup_tasks', {
+        older_than_days: 1, dry_run: false, force_worktrees: true,
+      });
+      check(
+        forced.payload.removed === 1 &&
+          !fs.existsSync(wtTaskDir) &&
+          !fs.existsSync(wtCleanTree),
+        'force_worktrees deletes the dirty worktree and task directory',
+        forced.payload,
+      );
+    } finally {
+      wtCleanBridge.close();
+    }
+  }
 
   console.log('\n[13] runner reuses the bridge-resolved PATH (one login shell per bridge)');
   const shellLog = path.join(ROOT, 'shell-called.log');
@@ -784,6 +1324,24 @@ try {
     'doctor reports the agent probe aggregate',
     parsedA?.results?.filter((r) => r.area === 'agents'),
   );
+
+  const runSmokeDoctor = (agent) =>
+    spawnSync(process.execPath, [path.join(PLUGIN, 'server', 'doctor.mjs'), '--offline', '--json', '--smoke', agent], {
+      env: doctorEnv,
+      encoding: 'utf8',
+      timeout: 60000,
+    });
+  for (const agent of ['codex', 'kimi']) {
+    const smoke = runSmokeDoctor(agent);
+    let parsed = null;
+    try { parsed = JSON.parse(smoke.stdout); } catch { /* below */ }
+    check(
+      smoke.status === 0 && parsed?.ok === true &&
+        parsed.results.some((r) => r.area === 'smoke' && r.status === 'ok'),
+      `doctor --smoke ${agent} exercises the primary ${agent === 'kimi' ? 'ACP' : 'exec'} path`,
+      { status: smoke.status, stderr: smoke.stderr?.slice(0, 300), results: parsed?.results?.filter((r) => r.area === 'smoke') },
+    );
+  }
 
   console.log(`\n=== ${pass} passed, ${fail} failed ===`);
 } catch (error) {

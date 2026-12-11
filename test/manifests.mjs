@@ -260,6 +260,17 @@ check(
     }
   })(),
 );
+check(
+  'the uninstaller exists and is executable',
+  (() => {
+    try {
+      fs.accessSync(path.join(PLUGIN, 'uninstall.sh'), fs.constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  })(),
+);
 
 console.log(`manifests: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

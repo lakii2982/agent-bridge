@@ -75,6 +75,7 @@ try {
   check(failedDone?.exit_code === 3, 'exit code captured', failedDone?.exit_code);
   check(/exited with code 3/.test(failedDone?.error ?? ''), 'error explains exit code', failedDone?.error);
   check(/auth error/.test(failedDone?.stderr_tail ?? ''), 'stderr tail attached', failedDone?.stderr_tail);
+  check(failedDone?.failure_kind === 'auth', 'failure is classified as auth', failedDone?.failure_kind);
 
   console.log('\n[B] timeout terminates the run');
   const slow = await c.tool('delegate_task', { agent: 'kimi', prompt: 'slow __SLEEP__', cwd: PROJ, timeout_ms: 1500 });
@@ -86,6 +87,7 @@ try {
   }
   check(slowDone?.status === 'timeout', `status is timeout (${slowDone?.status})`, slowDone);
   check(/timed out after 1500 ms/.test(slowDone?.error ?? ''), 'timeout message', slowDone?.error);
+  check(slowDone?.failure_kind === 'timeout', 'timeout is classified', slowDone?.failure_kind);
 
   console.log('\n[C] orphaned task self-heals');
   const fakeId = 't_20260101000000_abcdef';
@@ -97,6 +99,54 @@ try {
   }, null, 2));
   const healed = await c.tool('task_status', { task_id: fakeId });
   check(healed.payload.status === 'interrupted', `dead runner -> interrupted (${healed.payload.status})`, healed.payload);
+  check(healed.payload.failure_kind === 'interrupted', 'interrupted is classified', healed.payload.failure_kind);
+  const staleCancel = await c.tool('cancel_task', { task_id: fakeId });
+  check(
+    staleCancel.payload.canceled === false &&
+      staleCancel.payload.signaled !== true &&
+      staleCancel.payload.status === 'interrupted',
+    'cancel of a stale running record reconciles first and signals nothing',
+    staleCancel.payload,
+  );
+
+  // No timestamp in the id: the usage report's fast path must still read it.
+  const staleUsageId = 't_stale_usage';
+  const staleUsageDir = path.join(ROOT, 'state/tasks', staleUsageId);
+  fs.mkdirSync(staleUsageDir, { recursive: true });
+  fs.writeFileSync(path.join(staleUsageDir, 'task.json'), JSON.stringify({
+    id: staleUsageId, agent: 'codex', status: 'running', runnerPid: 999998,
+    createdAt: new Date().toISOString(),
+  }, null, 2));
+  const usageAfterReconcile = await c.tool('usage_report', { days: 1 });
+  const codexUsage = usageAfterReconcile.payload.agents.find((agent) => agent.agent === 'codex');
+  check(
+    (codexUsage?.by_status?.interrupted ?? 0) >= 1 &&
+      (codexUsage?.failure_kinds?.interrupted ?? 0) >= 1,
+    'usage_report reconciles stale running tasks before aggregating',
+    codexUsage,
+  );
+
+  const orphan = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
+  const orphanId = 't_orphan_cleanup';
+  const orphanDir = path.join(ROOT, 'state/tasks', orphanId);
+  fs.mkdirSync(orphanDir, { recursive: true });
+  fs.writeFileSync(path.join(orphanDir, 'task.json'), JSON.stringify({
+    id: orphanId, agent: 'codex', status: 'running',
+    runnerPid: 999997, runnerStartedAt: new Date().toISOString(),
+    childPid: orphan.pid, childPgid: orphan.pid, childStartedAt: new Date().toISOString(),
+    createdAt: new Date().toISOString(),
+  }, null, 2));
+  const orphanStatus = await c.tool('task_status', { task_id: orphanId });
+  check(
+    orphanStatus.payload.status === 'interrupted' && orphanStatus.payload.orphan_reaped === true,
+    'a dead runner\'s live child group is reaped during reconciliation',
+    orphanStatus.payload,
+  );
+  await sleep(600);
+  let orphanAlive = true;
+  try { process.kill(orphan.pid, 0); } catch { orphanAlive = false; }
+  check(!orphanAlive, 'the orphaned child process is actually gone', { pid: orphan.pid });
+  try { orphan.kill('SIGKILL'); } catch { /* already gone */ }
 
   console.log('\n[D] task survives a bridge restart');
   const nap = await c.tool('delegate_task', { agent: 'codex', prompt: 'nap __NAP__', cwd: PROJ });
@@ -151,6 +201,45 @@ try {
   } catch (error) {
     check(false, 'concurrent update workers ran', error.message);
   }
+
+  console.log('\n[E2] terminal states are immutable (compare-and-set transition)');
+  const transitionId = 't_transition_test';
+  const transitionDir = path.join(lockHome, 'tasks', transitionId);
+  fs.mkdirSync(transitionDir, { recursive: true });
+  fs.writeFileSync(path.join(transitionDir, 'task.json'), JSON.stringify({
+    id: transitionId, agent: 'codex', status: 'succeeded', createdAt: new Date().toISOString(),
+  }, null, 2));
+  const transitionCode = `
+    import fs from 'node:fs';
+    import { transitionTask, readTask } from ${JSON.stringify(storeUrl)};
+    const id = ${JSON.stringify(transitionId)};
+    const file = process.env.AGENT_BRIDGE_HOME + '/tasks/' + id + '/task.json';
+    const blocked = transitionTask(id, ['starting'], { status: 'running' });
+    const afterBlocked = readTask(id)?.status;
+    const current = JSON.parse(fs.readFileSync(file, 'utf8'));
+    fs.writeFileSync(file, JSON.stringify({ ...current, status: 'starting' }));
+    const applied = transitionTask(id, ['starting'], { status: 'running', runnerPid: 1 });
+    console.log(JSON.stringify({
+      blocked, afterBlocked,
+      applied: applied?.status,
+      afterApplied: readTask(id)?.status,
+    }));
+  `;
+  const transitionRun = spawnSync(process.execPath, ['--input-type=module', '-e', transitionCode], {
+    env: { ...process.env, AGENT_BRIDGE_HOME: lockHome },
+    encoding: 'utf8',
+  });
+  let transitionResult = null;
+  try { transitionResult = JSON.parse(transitionRun.stdout.trim()); } catch { /* below */ }
+  check(
+    transitionRun.status === 0 &&
+      transitionResult?.blocked === null &&
+      transitionResult?.afterBlocked === 'succeeded' &&
+      transitionResult?.applied === 'running' &&
+      transitionResult?.afterApplied === 'running',
+    'a stale starting→running patch cannot overwrite a terminal status',
+    { status: transitionRun.status, stderr: transitionRun.stderr, result: transitionResult },
+  );
 
   const lockPath = path.join(lockDir, 'task.json.lock');
   const updateWithLock = (id, timeout) => spawnSync(process.execPath, ['--input-type=module', '-e', `

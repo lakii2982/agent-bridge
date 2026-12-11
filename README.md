@@ -8,7 +8,7 @@
 
 其中四家原生说 **ACP**（Agent Client Protocol）：bridge 作为 ACP client 驱动完整会话（`session/new` → `session/prompt`，进度走 `session/update`，续聊走 `session/load`/`session/resume`），权限请求由 bridge 自动批准。codex 没有原生 ACP，维持官方 `codex exec --json` headless 协议；claude 走 `claude -p --output-format json`。新任务的 ACP 握手失败时会自动降级到该家的 exec 一次性模式（续聊任务永不降级）。多入口协作与额度调度的设计见 [docs/orchestration.md](docs/orchestration.md)。
 
-插件同时适配**四个原生宿主**：**Claude Code / Claude Desktop**、**Codex CLI / Codex Desktop**、**Antigravity CLI / Antigravity Desktop**、**DeepSeek Harness (DSH) CLI / Desktop**。同一份代码、同一个 MCP server——装到哪边，哪边就能用全部八个工具委托其余五家 CLI（也可以委托宿主自己那一家的另一个进程）。任一宿主都能作为唯一入口完成拆解、路由、终审与集成。
+插件同时适配**四个原生宿主**：**Claude Code / Claude Desktop**、**Codex CLI / Codex Desktop**、**Antigravity CLI / Antigravity Desktop**、**DeepSeek Harness (DSH) CLI / Desktop**。同一份代码、同一个 MCP server——装到哪边，哪边就能用全部九个工具委托其余五家 CLI（也可以委托宿主自己那一家的另一个进程）。任一宿主都能作为唯一入口完成拆解、路由、终审与集成。
 
 ## 一条命令装好
 
@@ -47,6 +47,10 @@ Antigravity 的 MCP 声明由 node 做 JSON 编码，路径里有空格、引号
 ./install.sh --strict        # 自检失败时以非零退出码结束（默认只告警）
 ```
 
+卸载用 `./uninstall.sh`（同样支持 `--no-claude` / `--no-codex` / `--no-agy` / `--no-dsh`；
+`--keep-marketplaces` 保留本地市场条目）。它只移除插件注册和软链，**不动
+`~/.agent-bridge/tasks`**；要丢历史请自己删除或先运行 `cleanup_tasks`。
+
 接别的 MCP 客户端：command 填 `/bin/sh`，args 填 `["<插件目录>/bin/launch.sh"]`。
 
 ## 架构
@@ -62,11 +66,15 @@ bridge.mjs ──spawn(detached)──► runner.mjs ──ACP(stdio JSON-RPC)�
 ```
 
 - **多宿主单入口**：四个宿主加载的是同一份 MCP server；任一宿主都能拆解、派活、取结果。宿主身份不影响目标 CLI 的选择。
-- **异步**：`delegate_task` 立刻返回 task_id，任务在独立进程组里跑，可多个并行。
-- **跨重启**：状态落盘，app 重开后照样取结果；runner 被强杀时状态自愈成 `interrupted`。
-- **可取消**：`cancel_task` 先走协议内 `session/cancel`，给 ACP server 约 2 秒收尾（等 turn 落定或进程退出），再向进程组发 SIGTERM，约 2 秒后仍不退出则 SIGKILL，连带 agent 自己起的子进程一起收掉；被取消的任务以 `error: "canceled by user"` 结束。
-- **可续聊**：ACP 任务走 `session/load`（或 `session/resume`）；`codex` 走 `codex exec resume`，`claude` 走 `--resume`。ACP 握手失败时只有**新任务**会自动降级到 exec 一次性模式——**续聊任务永不降级**（dsh 没有 exec 续聊，强设 `AGENT_BRIDGE_PROTOCOL=exec` 会让 dsh 的 `resume_task` 直接报错）。ACP 会话 id 在 `session/new` 响应时即落盘，中途被杀也能续。
-- **可观测**：ACP 的 `session/update`（工具调用、计划、权限决定、usage）以结构化 JSON 行写进 stdout.log，`task_log` 实时可看；`stop_reason`/`usage`/`duration_ms` 落 task.json，`usage_report` 按 agent × 天/周聚合历史。
+- **异步**：`delegate_task` 立刻返回 task_id，任务在独立进程组里跑，可多个并行；每家默认最多 4 个并发任务（`AGENT_BRIDGE_MAX_CONCURRENCY` 可调，0 = 不限），避免一次 fan-out 打爆单家额度。
+- **跨重启**：状态落盘，app 重开后照样取结果；runner 被强杀时状态自愈成 `interrupted`，并在能确认身份时清理它遗留的 detached CLI 进程组。终态不可变：迟到的 `running` 写入不会把已完成任务改回去。
+- **可取消**：`cancel_task` 先核对 runner 进程身份再发信号（避免 PID 复用误杀），走协议内 `session/cancel`，给 ACP server 约 2 秒收尾，再向进程组发 SIGTERM，约 2 秒后仍不退出则 SIGKILL；被取消的任务以 `error: "canceled by user"` 结束。
+- **可续聊**：ACP 任务走 `session/load`（或 `session/resume`）；`codex` 走 `codex exec resume`，`claude` 走 `--resume`。续聊会继承父任务的 `agent_name`、`extra_args`、`timeout` 和 `permission`；ACP resume 会重新读取 load/resume 响应里的 configOptions/modes，模型和只读模式不会悄悄丢。ACP 握手失败时只有**新任务**会自动降级到 exec 一次性模式——**续聊任务永不降级**（dsh 没有 exec 续聊）。
+- **权限与隔离**：`permission: "read-only"` 映射到 codex 的 `--sandbox read-only`、claude 的 `--permission-mode plan`，ACP agent 走 `plan` 会话模式（服务端不提供时任务直接失败，不会静默全权运行）；`worktree: true` 会从 `cwd` 的 git 仓库开独立 worktree，并行任务零互踩。
+- **图片附件**：`images` 传绝对路径（png/jpg/webp/gif，≤20 MB）。codex 用 `--image`，kimi/antigravity/opencode 走 ACP image content block（运行时核对 `promptCapabilities.image`）；claude 的 `-p` 文本路径与 dsh 不支持附件，直接拒绝，不会静默丢图。
+- **可观测**：ACP 的 `session/update`（工具调用、计划、权限决定、usage）以结构化 JSON 行写进 stdout.log，`task_log` 实时可看；`stop_reason`/`usage`/`failure_kind`/`duration_ms` 落 task.json，`usage_report` 按 agent × 天/周聚合历史，上下文窗口占用和计费 token 分开统计。
+- **可治理**：`cleanup_tasks` 按保留期清理任务目录（默认 dry-run，running 任务永不删除），`AGENT_BRIDGE_RETENTION_DAYS` 可选自动清理。
+- **长 prompt 不再走 argv**：claude 与 codex 通过 stdin 接收 prompt；其余 exec agent 在下发前检查 argv 体积，超限给出可操作错误，避免 `E2BIG` 和 `ps` 泄漏。
 - 零依赖：只用 Node 标准库，不需要 `npm install`。
 
 ## 前置要求
@@ -127,17 +135,18 @@ node <插件目录>/server/doctor.mjs
 
 | 工具 | 作用 |
 |---|---|
-| `list_agents` | 发现可用 CLI、版本、登录态、代理状态、权限档位；每家带 7 天 `quota_hint`（任务数/失败率/用量一句话提示） |
-| `delegate_task` | 派活，立即返回 task_id（`agent`/`prompt` 必填，可选 `cwd`/`model`/`timeout_ms`） |
-| `task_status` | 单个任务状态，或省略 task_id 列出最近 20 个 |
-| `task_result` | 取结果，`wait_ms` 最多阻塞 120s |
+| `list_agents` | 发现可用 CLI、版本、登录态、代理状态、只读支持；每家带 7 天 `recent_usage`（任务数/失败率/token；`quota_hint` 保留为兼容别名——它是本地历史，不是厂商剩余额度） |
+| `delegate_task` | 派活，立即返回 task_id（`agent`/`prompt` 必填，可选 `cwd`/`model`/`timeout_ms`/`permission`/`worktree`/`images`/`agent_name`/`extra_args`） |
+| `task_status` | 单个任务状态，或分页列出最近任务（`limit`/`offset`） |
+| `task_result` | 取结果，`wait_ms` 最多阻塞 120s；默认返回尾部 12000 字符，`full:true` 最多 4 MB |
 | `task_log` | 看 stdout/stderr 的实时尾巴 |
-| `resume_task` | 同一 session 里追问，返回新的 task_id |
-| `cancel_task` | 取消运行中的任务 |
-| `usage_report` | 按 agent × 天/周聚合历史任务：任务数、成功/失败、时长、token 用量（各家字段宽松归一化成 input/output/total），默认最近 7 天（`days`/`granularity`/`agent` 可调） |
+| `resume_task` | 同一 session 里追问，返回新的 task_id；继承父任务的 agent_name/extra_args/timeout/permission |
+| `cancel_task` | 取消运行中的任务（先校验 runner 身份，再发进程组信号） |
+| `usage_report` | 按 agent × 天/周聚合历史任务：任务数、成功/失败、`failure_kind`、时长、token 用量；上下文占用单列 `context_usage`，默认最近 7 天 |
+| `cleanup_tasks` | 按保留期清理已完成任务目录/worktree/scratch（默认 dry-run；running 任务不删；有未提交改动的 worktree 默认保留，需 `force_worktrees:true`） |
 
 典型节奏：`delegate_task` → `task_result {wait_ms: 60000}` → 没完就再来一次或看 `task_log`。
-批量派活前可先 `usage_report`（或看 `list_agents` 的 `quota_hint`）：哪家最近失败率高、token 烧得猛，一眼可见。
+批量派活前可先 `usage_report`（或看 `list_agents` 的 `recent_usage`）：哪家最近失败率高、失败原因是什么、token 烧得猛，一眼可见。任务返回里带 `failure_kind`，便于按 auth / rate_limit / quota / network / model / capability / protocol 等类别决定换哪条通道。
 
 ## 实际执行的命令
 
@@ -145,21 +154,25 @@ node <插件目录>/server/doctor.mjs
 
 | Agent | 主路径（ACP） | 降级路径（exec，仅新任务握手失败时自动启用） |
 |---|---|---|
-| codex | —（无原生 ACP） | `codex exec [--skip-git-repo-check] --json --sandbox danger-full-access -o result.md [-m M] "<prompt>"`；续聊 `codex exec resume <thread_id> --config sandbox_mode="danger-full-access" ...` |
-| claude | —（无原生 ACP） | `claude -p "<prompt>" --output-format json --dangerously-skip-permissions [--model M]`；续聊加 `--resume <session_id>` |
-| kimi | `kimi acp` → session/new →（set_mode yolo、set_config_option model）→ session/prompt | `kimi -p "<prompt>" --output-format stream-json [-m M]`；续聊加 `-S <session_id>` |
+| codex | —（无原生 ACP） | `codex exec [--skip-git-repo-check] --json --sandbox <full\|read-only> -o result.md [-m M] [--image FILE]... -`，prompt 走 stdin；续聊 `codex exec resume <thread_id> --config sandbox_mode="<full\|read-only>" ... -` |
+| claude | —（无原生 ACP） | `claude -p --output-format json <--dangerously-skip-permissions\|--permission-mode plan> [--model M]`，prompt 走 stdin；续聊加 `--resume <session_id>` |
+| kimi | `kimi acp` → session/new →（set_mode yolo/plan、set_config_option model）→ session/prompt | `kimi -p "<prompt>" --output-format stream-json [-m M]`；续聊加 `-S <session_id>` |
 | opencode | `opencode acp` → 同上（私有 server 进程，非共享后台服务） | `opencode run "<prompt>" --auto --format json [-m provider/model] [--agent NAME]`；续聊 `--session <ses_id>` |
-| antigravity | `agy acp --dangerously-skip-permissions --process-per-session [--agent NAME]` → 同上 | `agy -p "<prompt>" --output-format json --dangerously-skip-permissions [--model M]`；续聊 `--conversation <id>` |
+| antigravity | `agy acp [--dangerously-skip-permissions] --process-per-session [--agent NAME]` → 同上 | `agy -p "<prompt>" --output-format json --dangerously-skip-permissions [--model M]`；续聊 `--conversation <id>` |
 | dsh | `dsh --profile acp` → 同上（模型/推理档位走 configOptions） | `dsh headless "<prompt>"`（无续聊） |
 
 ACP 路径上模型与档位不走进程参数，而是会话协商：`session/set_config_option`（model）与
-`session/set_mode`（kimi 的 yolo）。`model` 参数先在各家的 configOptions 列表里按
+`session/set_mode`（kimi 的 yolo，只读任务用 plan）。`model` 参数先在各家的 configOptions 列表里按
 value/name 模糊匹配（比如 dsh 传 `deepseek-v4-pro` 会命中
-`["deepseek-official","deepseek-v4-pro"]`），匹配不到就原样下发。
+`["deepseek-official","deepseek-v4-pro"]`）；**列表非空但匹配不到时任务直接失败**，不再静默回落到默认模型。`resume` 会重新读取 load/resume 响应里的 configOptions/modes。
 
 claude 没有 ACP 入口，exec 结果是一个 JSON 对象：adapter 解析 `result`、`is_error` 与
 `usage`——`is_error: true` 直接判失败，不会把错误文本当答案；续聊用
 `--resume <session_id>` 沿用同一个 Claude Code 会话，token 用量也随结果落盘。
+
+`permission:"read-only"` 时：codex 用 `--sandbox read-only`，claude 用
+`--permission-mode plan`，ACP agent 用 `plan` 会话模式；如果服务端没有 plan mode，
+任务会明确失败而不是退回全权执行。
 
 几处刻意的细节：codex 的 `--full-auto` 上游已废弃，改用 `--sandbox`；codex 在非 git 目录
 会拒绝运行，自动补 `--skip-git-repo-check`；`codex exec resume` 不接受 `--sandbox`，续聊改用
@@ -177,6 +190,9 @@ agy 的 `--mode auto` 选的是 agent 执行模式而非审批开关，无人值
 | `AGENT_BRIDGE_SNIFF` | 开 | 设 `0` 关闭端口嗅探 |
 | `AGENT_BRIDGE_VERIFY_PROXY` | 开 | 设 `0` 关闭代理存活校验（仅测试用） |
 | `AGENT_BRIDGE_PROTOCOL` | 自动 | 设 `exec` 强制全部走 exec 一次性模式（ACP 回归时的逃生门） |
+| `AGENT_BRIDGE_MAX_CONCURRENCY` | `4` | 单家 agent 最大并发任务数；`0` 表示不限 |
+| `AGENT_BRIDGE_MAX_ARGV_BYTES` | `98304` | 非 stdin exec 路径的 argv 体积上限；超限返回可操作错误 |
+| `AGENT_BRIDGE_RETENTION_DAYS` | 不清理 | 设置后启动时自动删除更早的已完成任务；带 worktree 的任务跳过不删 |
 
 ## 测试
 
@@ -185,8 +201,8 @@ agy 的 `--mode auto` 选的是 agent 执行模式而非审批开关，无人值
 ```bash
 ./test/run.sh              # 四套全跑
 ./test/run.sh manifests    # 多宿主清单一致性：名字 / 版本 / MCP 声明
-./test/run.sh e2e          # 协议 / ACP / 解析 / 续聊 / 降级 / 取消 / usage_report / 错误路径
-./test/run.sh resilience   # 失败 / 超时 / 孤儿任务 / 跨重启恢复
+./test/run.sh e2e          # 协议 / ACP / 续聊 / 只读 / worktree / 并发上限 / 清理 / usage_report
+./test/run.sh resilience   # 失败分类 / 超时 / 孤儿任务 / 跨重启 / 终态 CAS / 损坏状态
 ./test/run.sh proxy        # 代理解析 / 选择顺序 / 存活校验 / 真实走代理的请求
 ```
 
@@ -221,11 +237,12 @@ CLI 子进程）发一次请求，确认子进程拿到的 `HTTPS_PROXY` 真的�
 │   ├── runner.mjs                每个任务一个进程：ACP 会话或 exec 一次性、落盘结果、握手失败降级
 │   ├── adapters.mjs              各 CLI 的协议（acp/exec）、启动参数、exec 解析、登录探测
 │   ├── doctor.mjs                自检（含每家 ACP 握手）
-│   └── lib/                      acp（ACP client）· paths（PATH 解析）· proxy（代理解析）· store（任务落盘）· usage（历史聚合/用量归一化）
+│   └── lib/                      acp（ACP client）· paths（PATH 解析）· proxy（代理解析）· store（任务落盘/锁/CAS）· usage（历史聚合/用量归一化）· failure（失败分类）
 ├── skills/agent-bridge/SKILL.md  给宿主模型看的使用说明（四个宿主共用）
 ├── docs/                         orchestration.md（协作架构与额度策略）· protocol-analysis.md（ACP 调研）
 ├── test/                         mock CLI（含 mock ACP server）测试 + 清单一致性测试
-└── install.sh                    安装（Claude / Codex / Antigravity / DSH 四个宿主）
+├── install.sh                    安装（Claude / Codex / Antigravity / DSH 四个宿主）
+└── uninstall.sh                  卸载插件注册与软链（不动任务历史）
 ```
 
 一轮改动的固定顺序：
@@ -273,9 +290,29 @@ CLI 子进程）发一次请求，确认子进程拿到的 `HTTPS_PROXY` 真的�
 - dsh 的 exec 降级（`dsh headless`）没有续聊能力；续聊必须走 ACP（`session/resume`）。
   强设 `AGENT_BRIDGE_PROTOCOL=exec` 会让 dsh 的 `resume_task` 直接失败
   （"requires ACP to resume a session"）。
-- codex 续聊用 `codex exec resume` 并带 `--config sandbox_mode="danger-full-access"`
-  保住全权沙箱（在 codex-cli 0.174.0 上验证通过）；更老的 codex 版本可能拒绝该
-  `--config` 覆盖，报参数错误时升级 codex 即可。
+- codex 续聊用 `codex exec resume` 并带 `--config sandbox_mode="<full|read-only>"`
+  保住沙箱语义（在 codex-cli 0.174.0 上验证通过）；更老的 codex 版本可能拒绝该
+  `--config` 覆盖，报参数错误时升级 codex 即可。`--config` 在新版 codex 里标记为
+  deprecated，仍可用；若未来移除，adapter 需要跟着改。
+- 只有 claude 和 codex 的 exec 路径走 stdin。kimi / opencode / agy / dsh 的 exec
+  降级仍把 prompt 放 argv，受 `AGENT_BRIDGE_MAX_ARGV_BYTES` 保护；超限会直接报错，
+  不会静默截断。长 brief 优先用 ACP 主路径。
+- `permission:"read-only"` 的实测能力：codex/claude 用厂商参数（稳定）；agy 与
+  opencode 的 `plan` 模式实测可用；kimi 2.10.0 虽然 advertise 了 plan，但
+  `session/set_mode plan` 会返回 internal error——任务会安全失败；dsh 0.2.3 没有
+  `session/set_mode`，因此直接拒绝只读请求。任何无法强制只读的情况都不会退回全权。
+- `worktree:true` 创建的 worktree 不会自动删除，留给用户检查/合并；清理用
+  `cleanup_tasks` 或自己 `git worktree remove`。`cleanup_tasks` 默认不会删有
+  未提交改动的 worktree（也不会删对应的 task 目录），只有显式
+  `force_worktrees:true` 才会强制删除；自动保留期会跳过所有 worktree 任务。
+  并行任务共用同一 cwd 仍会互相踩。
+- `recent_usage` / `quota_hint` 是**本地任务历史**，不是厂商剩余额度；厂商 CLI 不暴露
+  订阅窗口余额。失败率是小样本统计，只作选路参考。
+- 图片附件的覆盖范围：codex（`--image`）、kimi / antigravity / opencode（ACP
+  image block）支持；claude 的 headless `-p` 文本路径与 dsh 不支持，会直接拒绝。
+  ACP 服务端若没有 `promptCapabilities.image`，任务失败而不是丢掉附件。
+- 宿主侧工具审批因宿主而异：Codex 的 `.mcp.codex.json` 预批准了工具；Claude /
+  Antigravity / DSH 可能仍需在宿主里首次批准 MCP 工具。
 
 ## License
 
